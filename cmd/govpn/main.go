@@ -166,7 +166,7 @@ func run(port int, peer netip.AddrPort, addr netip.Prefix, privateKeyFile string
 		return err
 	}
 
-	handshake := noise.NewHandshake(key, peerPublic)
+	handshake := noise.NewHandshake(key, peerPublic, [32]byte{})
 
 	// Create TUN interface
 	dev, err := tun.New()

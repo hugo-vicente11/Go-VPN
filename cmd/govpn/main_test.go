@@ -668,7 +668,7 @@ func newKey(t *testing.T) *identity.PrivateKey {
 func newHandshakePair(t *testing.T) (local, peer *noise.Handshake) {
 	t.Helper()
 	localKey, peerKey := newKey(t), newKey(t)
-	return noise.NewHandshake(localKey, peerKey.PublicKey()), noise.NewHandshake(peerKey, localKey.PublicKey())
+	return noise.NewHandshake(localKey, peerKey.PublicKey(), [32]byte{}), noise.NewHandshake(peerKey, localKey.PublicKey(), [32]byte{})
 }
 
 // checkTunnel fails the test unless forward and s work as the two ends of a
@@ -740,9 +740,9 @@ func TestForwardFinishesHandshake(t *testing.T) {
 // session, and goes on.
 func TestForwardDropsInvalidHandshakeMessages(t *testing.T) {
 	localKey, peerKey := newKey(t), newKey(t)
-	ft := startForwardWith(t, noise.NewHandshake(localKey, peerKey.PublicKey()))
+	ft := startForwardWith(t, noise.NewHandshake(localKey, peerKey.PublicKey(), [32]byte{}))
 
-	initiation, err := noise.NewHandshake(peerKey, localKey.PublicKey()).CreateInitiation()
+	initiation, err := noise.NewHandshake(peerKey, localKey.PublicKey(), [32]byte{}).CreateInitiation()
 	if err != nil {
 		t.Fatalf("CreateInitiation: %v", err)
 	}
@@ -751,7 +751,7 @@ func TestForwardDropsInvalidHandshakeMessages(t *testing.T) {
 
 	// A stranger knows forward's public key, so its initiation passes mac1,
 	// but its static key is not the configured peer's.
-	stranger := noise.NewHandshake(newKey(t), localKey.PublicKey())
+	stranger := noise.NewHandshake(newKey(t), localKey.PublicKey(), [32]byte{})
 	strangerInitiation, err := stranger.CreateInitiation()
 	if err != nil {
 		t.Fatalf("CreateInitiation: %v", err)
@@ -936,7 +936,7 @@ func newOrderedHandshakePair(t *testing.T, localWins bool) (local, peer *noise.H
 	if (bytes.Compare(a.PublicKey().Bytes(), b.PublicKey().Bytes()) > 0) != localWins {
 		a, b = b, a
 	}
-	return noise.NewHandshake(a, b.PublicKey()), noise.NewHandshake(b, a.PublicKey())
+	return noise.NewHandshake(a, b.PublicKey(), [32]byte{}), noise.NewHandshake(b, a.PublicKey(), [32]byte{})
 }
 
 // TestForwardCrossedHandshakeWinner checks that a peer waiting for the

@@ -87,8 +87,18 @@ var (
 
 // NewHandshake returns a handshake between localStatic, this peer's private
 // key, and remoteStatic, the peer's public key. No message is created yet.
-func NewHandshake(localStatic *identity.PrivateKey, remoteStatic *identity.PublicKey) *Handshake {
-	return &Handshake{localStatic: localStatic, remoteStatic: remoteStatic, localPublic: localStatic.PublicKey()}
+//
+// psk is the preshared key, Q in the whitepaper, which both peers must share.
+// It is mixed into the keys when the response is created and consumed, so a
+// peer with a different psk fails the handshake. All zeros means no preshared
+// key, as in WireGuard.
+func NewHandshake(localStatic *identity.PrivateKey, remoteStatic *identity.PublicKey, psk [32]byte) *Handshake {
+	return &Handshake{
+		localStatic:  localStatic,
+		remoteStatic: remoteStatic,
+		localPublic:  localStatic.PublicKey(),
+		presharedKey: psk,
+	}
 }
 
 // createInitiationWith creates the initiation message, the first message of

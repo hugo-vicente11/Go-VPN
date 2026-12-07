@@ -41,7 +41,7 @@ func privateKey(t *testing.T, s string) *identity.PrivateKey {
 func initiatorHandshake(t *testing.T) *Handshake {
 	t.Helper()
 	bob := privateKey(t, bobPrivate).PublicKey()
-	return NewHandshake(privateKey(t, alicePrivate), bob)
+	return NewHandshake(privateKey(t, alicePrivate), bob, [32]byte{})
 }
 
 // createTestInitiation creates an initiation message with the fixed ephemeral
@@ -160,7 +160,7 @@ func TestCreateInitiationRejectsLowOrderKey(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewPublicKey: %v", err)
 	}
-	h := NewHandshake(privateKey(t, alicePrivate), zero)
+	h := NewHandshake(privateKey(t, alicePrivate), zero, [32]byte{})
 
 	if _, err := h.createInitiationWith(privateKey(t, ephemeralPrivate), testTime, testIndex); err == nil {
 		t.Fatal("createInitiationWith accepted an all-zero responder key")
@@ -203,7 +203,7 @@ func TestCreateInitiation(t *testing.T) {
 func responderHandshake(t *testing.T) *Handshake {
 	t.Helper()
 	alice := privateKey(t, alicePrivate).PublicKey()
-	return NewHandshake(privateKey(t, bobPrivate), alice)
+	return NewHandshake(privateKey(t, bobPrivate), alice, [32]byte{})
 }
 
 // TestConsumeInitiation checks that Bob accepts Alice's message and ends in
@@ -268,10 +268,10 @@ func TestConsumeInitiationRejects(t *testing.T) {
 	valid := createTestInitiation(t, initiatorHandshake(t))
 
 	// forAnotherResponder is Alice's message to Charlie instead of Bob.
-	forAnotherResponder := createTestInitiation(t, NewHandshake(privateKey(t, alicePrivate), charlie.PublicKey()))
+	forAnotherResponder := createTestInitiation(t, NewHandshake(privateKey(t, alicePrivate), charlie.PublicKey(), [32]byte{}))
 	// fromUnknownPeer is Charlie's message to Bob: Charlie knows Bob's key,
 	// but Bob expects Alice.
-	fromUnknownPeer := createTestInitiation(t, NewHandshake(charlie, bobPublic))
+	fromUnknownPeer := createTestInitiation(t, NewHandshake(charlie, bobPublic, [32]byte{}))
 
 	// older is Alice's message from a second before testTime.
 	older, err := initiatorHandshake(t).createInitiationWith(privateKey(t, ephemeralPrivate), testTime.Add(-time.Second), testIndex)
