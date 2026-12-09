@@ -236,10 +236,11 @@ func checkPeerPublicKey(private *identity.PrivateKey, peer *identity.PublicKey) 
 	return nil
 }
 
-// loadPrivateKey reads this peer's private key from the file at path. It
-// refuses files that group or others can access, because anyone who can read
-// the key can pretend to be this peer.
-func loadPrivateKey(path string) (*identity.PrivateKey, error) {
+// readSecretFile returns the contents of the file at path, which holds a
+// secret such as a key, without parsing them. It refuses files that group or
+// others can access, because anyone who can read the secret can use it. Every
+// error names the file, so the user knows which one to fix.
+func readSecretFile(path string) ([]byte, error) {
 	// Check and read the same open file, so it cannot be swapped in between.
 	f, err := os.Open(path)
 	if err != nil {
@@ -262,12 +263,42 @@ func loadPrivateKey(path string) (*identity.PrivateKey, error) {
 		return nil, fmt.Errorf("reading key file: %w", err)
 	}
 
+	return fileContents, nil
+}
+
+// loadPrivateKey reads this peer's private key from the file at path. It
+// refuses files that group or others can access, because anyone who can read
+// the key can pretend to be this peer.
+func loadPrivateKey(path string) (*identity.PrivateKey, error) {
+	fileContents, err := readSecretFile(path)
+	if err != nil {
+		return nil, err
+	}
+
 	key, err := identity.ParsePrivateKey(string(fileContents))
 	if err != nil {
 		return nil, fmt.Errorf("key file %s: %w", path, err)
 	}
 
 	return key, nil
+}
+
+// loadPresharedKey reads the preshared key from the file at path, in the
+// format govpn genpsk writes. Like loadPrivateKey, it refuses files that group
+// or others can access. It also refuses a key of all zeros, which would mean
+// no preshared key at all.
+func loadPresharedKey(path string) ([32]byte, error) {
+	fileContents, err := readSecretFile(path)
+	if err != nil {
+		return [32]byte{}, err
+	}
+
+	psk, err := identity.ParsePresharedKey(string(fileContents))
+	if err != nil {
+		return [32]byte{}, fmt.Errorf("preshared key file %s: %w", path, err)
+	}
+
+	return psk, nil
 }
 
 // genkey writes a new private key to w, in base64 followed by a newline,

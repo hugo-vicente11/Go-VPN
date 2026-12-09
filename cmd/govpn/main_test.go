@@ -132,6 +132,72 @@ const (
 	alicePublic  = "hSDwCYkwp1R0i33ctD73Wg2/Og0mOBr066SpjqqbTmo="
 )
 
+// testPSKFileContent is a preshared key file as govpn genpsk writes it: the
+// bytes 0x40 to 0x5f in base64, with a trailing newline.
+const testPSKFileContent = "QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl8=\n"
+
+// TestLoadPresharedKey checks that loadPresharedKey reads a valid file, and
+// that it refuses files others can read, missing files and invalid keys with
+// an error that names the file.
+func TestLoadPresharedKey(t *testing.T) {
+	var want [32]byte
+	for i := range want {
+		want[i] = byte(0x40 + i)
+	}
+	zero := base64.StdEncoding.EncodeToString(make([]byte, 32)) + "\n"
+
+	tests := []struct {
+		name    string
+		content string // file content; empty means the file is not created
+		mode    os.FileMode
+		wantErr string // substring the error must contain; empty means success
+	}{
+		{"valid", testPSKFileContent, 0o600, ""},
+		{"group readable", testPSKFileContent, 0o640, "chmod 600"},
+		{"world readable", testPSKFileContent, 0o644, "chmod 600"},
+		{"missing", "", 0, "no such file"},
+		{"garbage", "not a key", 0o600, "not valid base64"},
+		{"all zeros", zero, 0o600, "all zeros"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "preshared.key")
+			if tc.content != "" {
+				if err := os.WriteFile(path, []byte(tc.content), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				// WriteFile's mode is reduced by the umask, so set it explicitly.
+				if err := os.Chmod(path, tc.mode); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			got, err := loadPresharedKey(path)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("loadPresharedKey: %v", err)
+				}
+				if got != want {
+					t.Errorf("loadPresharedKey = %x, want %x", got, want)
+				}
+				return
+			}
+
+			if err == nil {
+				t.Fatalf("loadPresharedKey returned nil error, want one containing %q", tc.wantErr)
+			}
+			if msg := err.Error(); !strings.Contains(msg, tc.wantErr) {
+				t.Errorf("loadPresharedKey error = %q, want it to contain %q", msg, tc.wantErr)
+			}
+			// Every error must name the file, so the user knows which one to fix.
+			if msg := err.Error(); !strings.Contains(msg, path) {
+				t.Errorf("loadPresharedKey error = %q, want it to name %s", msg, path)
+			}
+		})
+	}
+}
+
 // errWrite is the error failingWriter returns.
 var errWrite = errors.New("write failed")
 
