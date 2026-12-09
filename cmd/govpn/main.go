@@ -79,6 +79,7 @@ func main() {
 	flag.TextVar(&address, "address", netip.Prefix{}, "tunnel address of this peer, as `ip/len` (e.g. 10.0.0.1/24)")
 	peerPublicKey := flag.String("peer-public-key", "", "the peer's public `key`, in base64, as govpn pubkey writes it")
 	privateKeyPath := flag.String("private-key-file", "", "`path` to the base64 private key file, readable only by its owner")
+	presharedKeyPath := flag.String("preshared-key-file", "", "`path` to the base64 preshared key file, readable only by its owner")
 
 	flag.Usage = func() {
 		w := flag.CommandLine.Output()
@@ -134,7 +135,7 @@ Flags:
 		flagErrorf("-port must be between 1 and 65535, got %d", *port)
 	}
 
-	if err := run(*port, peer, address, *privateKeyPath, peerPublic); err != nil {
+	if err := run(*port, peer, address, *privateKeyPath, *presharedKeyPath, peerPublic); err != nil {
 		log.Fatal(err)
 	}
 
@@ -162,7 +163,7 @@ func flagErrorf(format string, args ...any) {
 	os.Exit(2)
 }
 
-func run(port int, peer netip.AddrPort, addr netip.Prefix, privateKeyFile string, peerPublic *identity.PublicKey) error {
+func run(port int, peer netip.AddrPort, addr netip.Prefix, privateKeyFile, presharedKeyFile string, peerPublic *identity.PublicKey) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -175,7 +176,15 @@ func run(port int, peer netip.AddrPort, addr netip.Prefix, privateKeyFile string
 		return err
 	}
 
-	handshake := noise.NewHandshake(key, peerPublic, [32]byte{})
+	var psk [32]byte
+	if presharedKeyFile != "" {
+		psk, err = loadPresharedKey(presharedKeyFile)
+		if err != nil {
+			return err
+		}
+	}
+
+	handshake := noise.NewHandshake(key, peerPublic, psk)
 
 	// Create TUN interface
 	dev, err := tun.New()

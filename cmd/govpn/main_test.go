@@ -1175,6 +1175,66 @@ func TestForwardTwoPeers(t *testing.T) {
 	deliver(t, b, a, "from b")
 }
 
+// checkNotDelivered puts packet on from's device for a while, as deliver does,
+// and fails the test if it ever comes out of to's device.
+func checkNotDelivered(t *testing.T, from, to *forwardTest, packet string) {
+	t.Helper()
+	deadline := time.After(200 * time.Millisecond)
+	for {
+		from.dev.put(t, []byte(packet))
+		select {
+		case got := <-to.dev.out:
+			t.Fatalf("device got %q, want nothing", got)
+		case <-time.After(20 * time.Millisecond):
+		case <-deadline:
+			return
+		}
+	}
+}
+
+// TestForwardTwoPeersPresharedKey runs two linked forwards, as in
+// TestForwardTwoPeers, with the preshared keys that run passes to
+// NewHandshake. With the same key, packets get through. With different keys,
+// or a key on one side only, every handshake fails, so no packet ever does.
+func TestForwardTwoPeersPresharedKey(t *testing.T) {
+	var psk, otherPSK [32]byte
+	for i := range psk {
+		psk[i] = byte(0x40 + i)
+	}
+	otherPSK = psk
+	otherPSK[31] ^= 0x01
+
+	tests := []struct {
+		name       string
+		pskA, pskB [32]byte
+		wantTunnel bool
+	}{
+		{"same key", psk, psk, true},
+		{"different keys", psk, otherPSK, false},
+		{"key on one side only", psk, [32]byte{}, false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			keyA, keyB := newKey(t), newKey(t)
+			ha := noise.NewHandshake(keyA, keyB.PublicKey(), tc.pskA)
+			hb := noise.NewHandshake(keyB, keyA.PublicKey(), tc.pskB)
+			a := launchForward(t, &peerState{handshake: ha, retryInterval: time.Hour}, nil)
+			b := launchForward(t, &peerState{handshake: hb, retryInterval: time.Hour}, nil)
+			link(t, a, b)
+			link(t, b, a)
+
+			if tc.wantTunnel {
+				deliver(t, a, b, "from a")
+				deliver(t, b, a, "from b")
+				return
+			}
+			checkNotDelivered(t, a, b, "from a")
+			checkNotDelivered(t, b, a, "from b")
+		})
+	}
+}
+
 // TestForwardWinnerAnswersWhenNotInitiating checks that the tie rule applies
 // only to crossed handshakes: a peer with the greater public key that is not
 // waiting for its own response still answers the peer's initiation.
