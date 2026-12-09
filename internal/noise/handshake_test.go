@@ -200,7 +200,7 @@ func TestCreateInitiation(t *testing.T) {
 }
 
 // responderHandshake returns Bob's side of a handshake with Alice.
-func responderHandshake(t *testing.T) *Handshake {
+func responderHandshake(t testing.TB) *Handshake {
 	t.Helper()
 	alice := privateKey(t, alicePrivate).PublicKey()
 	return NewHandshake(privateKey(t, bobPrivate), alice, [32]byte{})
@@ -394,7 +394,7 @@ const (
 
 // bobAfterInitiation returns Alice's and Bob's handshakes after Bob accepted
 // Alice's initiation message, ready for Bob to respond.
-func bobAfterInitiation(t *testing.T) (alice, bob *Handshake) {
+func bobAfterInitiation(t testing.TB) (alice, bob *Handshake) {
 	t.Helper()
 	alice, bob = initiatorHandshake(t), responderHandshake(t)
 	b := createTestInitiation(t, alice)
@@ -406,7 +406,7 @@ func bobAfterInitiation(t *testing.T) (alice, bob *Handshake) {
 
 // createTestResponse creates a response with Bob's fixed ephemeral key and
 // index.
-func createTestResponse(t *testing.T, bob *Handshake) [responseSize]byte {
+func createTestResponse(t testing.TB, bob *Handshake) [responseSize]byte {
 	t.Helper()
 	b, err := bob.createResponseWith(privateKey(t, responderEphemeral), responderIndex)
 	if err != nil {
@@ -690,6 +690,43 @@ func TestConsumeResponseAfterRejection(t *testing.T) {
 	if err := alice.ConsumeResponse(valid[:]); err != nil {
 		t.Errorf("ConsumeResponse of the real message after a forged one: %v", err)
 	}
+}
+
+// FuzzConsumeResponse gives Alice any bytes as the response to her initiation,
+// with mac1 computed again as in FuzzConsumeInitiation. ConsumeResponse must
+// never panic, and must leave the handshake unchanged when it fails. It may
+// accept only Bob's response: the responder index and mac2 are not
+// authenticated, so only they may differ.
+func FuzzConsumeResponse(f *testing.F) {
+	key := mac1Key(privateKey(f, alicePrivate).PublicKey())
+	_, bob := bobAfterInitiation(f)
+	valid := createTestResponse(f, bob)
+
+	f.Add(valid[:])
+	f.Add(valid[:responseSize-1])
+	f.Add([]byte{})
+
+	f.Fuzz(func(t *testing.T, b []byte) {
+		msg := bytes.Clone(b)
+		if len(msg) == responseSize {
+			setMAC1(msg, responseMAC1Offset, key)
+		}
+
+		alice := initiatorHandshake(t)
+		createTestInitiation(t, alice)
+		before := *alice
+		stateBefore := *alice.state
+		if err := alice.ConsumeResponse(msg); err != nil {
+			if *alice != before || *alice.state != stateBefore {
+				t.Fatalf("a rejected message changed the handshake: %v", err)
+			}
+			return
+		}
+
+		if !bytes.Equal(msg[:4], valid[:4]) || !bytes.Equal(msg[8:responseMAC1Offset], valid[8:responseMAC1Offset]) {
+			t.Fatalf("ConsumeResponse accepted a message Bob did not send: %x", msg)
+		}
+	})
 }
 
 // TestHandshake runs the whole handshake with random ephemeral keys, indices
