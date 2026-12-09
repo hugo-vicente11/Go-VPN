@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"io/fs"
@@ -171,6 +172,47 @@ func TestGenkeyIsRandom(t *testing.T) {
 	}
 }
 
+// runGenPSK calls genPSK and returns what it wrote, failing the test on
+// error.
+func runGenPSK(t *testing.T) string {
+	t.Helper()
+	var out bytes.Buffer
+	if err := genPSK(&out); err != nil {
+		t.Fatalf("genPSK: %v", err)
+	}
+	return out.String()
+}
+
+// TestGenPSK checks that genPSK writes one line: a preshared key in standard
+// base64 with padding, 44 characters for 32 bytes, the same format as
+// wg genpsk.
+func TestGenPSK(t *testing.T) {
+	out := runGenPSK(t)
+
+	psk, ok := strings.CutSuffix(out, "\n")
+	if !ok {
+		t.Fatalf("genPSK wrote %q, want it to end with a newline", out)
+	}
+	if len(psk) != 44 {
+		t.Errorf("genPSK wrote %d characters before the newline, want 44", len(psk))
+	}
+	raw, err := base64.StdEncoding.DecodeString(psk)
+	if err != nil {
+		t.Fatalf("genPSK wrote %q, not standard base64: %v", psk, err)
+	}
+	if len(raw) != 32 {
+		t.Errorf("genPSK wrote %d bytes, want 32", len(raw))
+	}
+}
+
+// TestGenPSKIsRandom checks that two calls give different keys, so genPSK
+// does not write a fixed or zero key.
+func TestGenPSKIsRandom(t *testing.T) {
+	if a, b := runGenPSK(t), runGenPSK(t); a == b {
+		t.Errorf("genPSK wrote %q twice", a)
+	}
+}
+
 func TestPubkey(t *testing.T) {
 	for _, input := range []string{alicePrivate, alicePrivate + "\n"} {
 		var out bytes.Buffer
@@ -231,7 +273,7 @@ func TestPubkeyRejectsInvalidKey(t *testing.T) {
 	}
 }
 
-// TestWriteErrors checks that genkey and pubkey report a failed write, so a
+// TestWriteErrors checks that genkey, genPSK and pubkey report a failed write, so a
 // user does not end up with an empty key file and no error.
 func TestWriteErrors(t *testing.T) {
 	tests := []struct {
@@ -239,6 +281,7 @@ func TestWriteErrors(t *testing.T) {
 		run  func() error
 	}{
 		{"genkey", func() error { return genkey(failingWriter{}) }},
+		{"genPSK", func() error { return genPSK(failingWriter{}) }},
 		{"pubkey", func() error { return pubkey(strings.NewReader(alicePrivate), failingWriter{}) }},
 	}
 

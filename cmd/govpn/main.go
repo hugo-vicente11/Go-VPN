@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	crand "crypto/rand"
+	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"flag"
@@ -56,6 +58,13 @@ func main() {
 		case "pubkey":
 			checkNoArgs("pubkey", "pubkey < private.key")
 			if err := pubkey(os.Stdin, os.Stdout); err != nil {
+				log.Fatal(err)
+			}
+			return
+
+		case "genpsk":
+			checkNoArgs("genpsk", "genpsk")
+			if err := genPSK(os.Stdout); err != nil {
 				log.Fatal(err)
 			}
 			return
@@ -274,6 +283,21 @@ func genkey(w io.Writer) error {
 		return fmt.Errorf("writing private key: %w", err)
 	}
 
+	return nil
+}
+
+// genPSK writes a new preshared key to w, in base64 followed by a newline.
+func genPSK(w io.Writer) error {
+	var psk [32]byte
+	_, err := crand.Read(psk[:])
+	if err != nil {
+		return err
+	}
+
+	_, err = fmt.Fprintln(w, base64.StdEncoding.EncodeToString(psk[:]))
+	if err != nil {
+		return fmt.Errorf("writing preshared key: %w", err)
+	}
 	return nil
 }
 
