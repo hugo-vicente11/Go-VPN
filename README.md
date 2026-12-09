@@ -237,6 +237,36 @@ If a peer was given the wrong public key for the other, or the peers have differ
 
 Clean up with `sudo ./scripts/lab-down.sh`.
 
+## Testing
+
+```
+go test ./... -race
+```
+
+The handshake is also checked against `internal/noise/testdata/handshake_vectors.py`, an independent implementation written from the WireGuard whitepaper. It needs only Python's standard library:
+
+```
+python3 -I internal/noise/testdata/handshake_vectors.py
+```
+
+### Fuzzing
+
+The code that reads bytes from the network has fuzz targets. Each one gets random inputs, and checks that the code never panics and never accepts a message it should reject:
+
+| Target | Package | Checks |
+|---|---|---|
+| `FuzzUnmarshalInitiation`, `FuzzUnmarshalResponse` | `internal/noise` | A message is either rejected, or gives back the exact same bytes when marshaled again. |
+| `FuzzConsumeInitiation`, `FuzzConsumeResponse` | `internal/noise` | A rejected message leaves the handshake unchanged, and only the real peer's message is accepted. |
+| `FuzzOpen` | `internal/session` | Only a message sealed with the session's key opens. |
+
+Run one target at a time, for as long as you want:
+
+```
+go test ./internal/noise -run='^$' -fuzz='^FuzzConsumeInitiation$' -fuzztime=10m
+```
+
+CI runs each target for 30 seconds. When a target fails, the input is saved in `testdata/fuzz/` next to the test. Commit that file with the fix, and `go test` runs it as a normal test from then on.
+
 ## Project layout
 
 | Path | Purpose |
