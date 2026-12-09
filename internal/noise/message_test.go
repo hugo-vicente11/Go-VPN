@@ -66,6 +66,71 @@ func TestResponseRoundTrip(t *testing.T) {
 	}
 }
 
+// FuzzUnmarshalInitiation checks unmarshal with any bytes, as a peer or an
+// attacker could send. It must never panic. It either rejects the input with
+// errMessageSize or errMessageType and leaves the message unchanged, or
+// accepts it, and then marshal gives back exactly the same bytes: the
+// reserved bytes included, which TestInitiationRoundTrip cannot check
+// because marshal always writes them as zero.
+func FuzzUnmarshalInitiation(f *testing.F) {
+	initiation, response := testInitiation(), testResponse()
+	validInitiation := initiation.marshal()
+	validResponse := response.marshal()
+
+	f.Add(validInitiation[:])
+	f.Add(validResponse[:])
+	f.Add([]byte{})
+
+	f.Fuzz(func(t *testing.T, b []byte) {
+		var m initiationMessage
+		err := m.unmarshal(b)
+		if err != nil {
+			if !errors.Is(err, errMessageSize) && !errors.Is(err, errMessageType) {
+				t.Fatalf("unmarshal error = %v, want %v or %v", err, errMessageSize, errMessageType)
+			}
+			if m != (initiationMessage{}) {
+				t.Fatal("a failed unmarshal changed the message")
+			}
+			return
+		}
+
+		got := m.marshal()
+		if !bytes.Equal(got[:], b) {
+			t.Fatalf("marshal(unmarshal(b)) = %x, want %x", got, b)
+		}
+	})
+}
+
+// FuzzUnmarshalResponse is FuzzUnmarshalInitiation for the response message.
+func FuzzUnmarshalResponse(f *testing.F) {
+	initiation, response := testInitiation(), testResponse()
+	validInitiation := initiation.marshal()
+	validResponse := response.marshal()
+
+	f.Add(validInitiation[:])
+	f.Add(validResponse[:])
+	f.Add([]byte{})
+
+	f.Fuzz(func(t *testing.T, b []byte) {
+		var m responseMessage
+		err := m.unmarshal(b)
+		if err != nil {
+			if !errors.Is(err, errMessageSize) && !errors.Is(err, errMessageType) {
+				t.Fatalf("unmarshal error = %v, want %v or %v", err, errMessageSize, errMessageType)
+			}
+			if m != (responseMessage{}) {
+				t.Fatal("a failed unmarshal changed the message")
+			}
+			return
+		}
+
+		got := m.marshal()
+		if !bytes.Equal(got[:], b) {
+			t.Fatalf("marshal(unmarshal(b)) = %x, want %x", got, b)
+		}
+	})
+}
+
 // field is a piece of a marshaled message that a layout test expects at a
 // given offset.
 type field struct {
