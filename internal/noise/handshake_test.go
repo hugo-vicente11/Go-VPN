@@ -28,7 +28,7 @@ var testTime = time.Date(2026, 11, 22, 12, 0, 0, 0, time.UTC)
 
 // privateKey returns the private key that s encodes, failing the test on
 // error.
-func privateKey(t *testing.T, s string) *identity.PrivateKey {
+func privateKey(t testing.TB, s string) *identity.PrivateKey {
 	t.Helper()
 	k, err := identity.ParsePrivateKey(s)
 	if err != nil {
@@ -38,7 +38,7 @@ func privateKey(t *testing.T, s string) *identity.PrivateKey {
 }
 
 // initiatorHandshake returns Alice's side of a handshake with Bob.
-func initiatorHandshake(t *testing.T) *Handshake {
+func initiatorHandshake(t testing.TB) *Handshake {
 	t.Helper()
 	bob := privateKey(t, bobPrivate).PublicKey()
 	return NewHandshake(privateKey(t, alicePrivate), bob, [32]byte{})
@@ -46,7 +46,7 @@ func initiatorHandshake(t *testing.T) *Handshake {
 
 // createTestInitiation creates an initiation message with the fixed ephemeral
 // key, index and time.
-func createTestInitiation(t *testing.T, h *Handshake) [initiationSize]byte {
+func createTestInitiation(t testing.TB, h *Handshake) [initiationSize]byte {
 	t.Helper()
 	b, err := h.createInitiationWith(privateKey(t, ephemeralPrivate), testTime, testIndex)
 	if err != nil {
@@ -346,6 +346,43 @@ func TestConsumeInitiationIndexIsNotEncrypted(t *testing.T) {
 	if bob.remoteIndex == testIndex {
 		t.Error("remoteIndex is the original index, want the changed one")
 	}
+}
+
+// FuzzConsumeInitiation gives Bob any bytes as an initiation. mac1 is computed
+// again for every input of the right size, so that the changes reach the
+// Diffie-Hellman steps and the decryption. ConsumeInitiation must never
+// panic, and must leave the handshake unchanged when it fails. It may accept
+// only Alice's message: the index and mac2 are not authenticated, so only
+// they may differ.
+func FuzzConsumeInitiation(f *testing.F) {
+	bob := privateKey(f, bobPrivate)
+	alicePublic := privateKey(f, alicePrivate).PublicKey()
+	key := mac1Key(bob.PublicKey())
+	valid := createTestInitiation(f, initiatorHandshake(f))
+
+	f.Add(valid[:])
+	f.Add(valid[:initiationSize-1])
+	f.Add([]byte{})
+
+	f.Fuzz(func(t *testing.T, b []byte) {
+		msg := bytes.Clone(b)
+		if len(msg) == initiationSize {
+			setMAC1(msg, initiationMAC1Offset, key)
+		}
+
+		h := NewHandshake(bob, alicePublic, [32]byte{})
+		before := *h
+		if err := h.ConsumeInitiation(msg); err != nil {
+			if *h != before {
+				t.Fatalf("a rejected message changed the handshake: %v", err)
+			}
+			return
+		}
+
+		if !bytes.Equal(msg[:4], valid[:4]) || !bytes.Equal(msg[8:initiationMAC1Offset], valid[8:initiationMAC1Offset]) {
+			t.Fatalf("ConsumeInitiation accepted a message Alice did not send: %x", msg)
+		}
+	})
 }
 
 // responderIndex is the fixed index Bob passes to createResponseWith, and
