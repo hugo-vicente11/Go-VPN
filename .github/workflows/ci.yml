@@ -40,6 +40,26 @@ jobs:
       - name: Test
         run: go test ./... -race
 
+  fuzz:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { package: ./internal/noise, target: FuzzUnmarshalInitiation }
+          - { package: ./internal/noise, target: FuzzUnmarshalResponse }
+          - { package: ./internal/noise, target: FuzzConsumeInitiation }
+          - { package: ./internal/noise, target: FuzzConsumeResponse }
+          - { package: ./internal/session, target: FuzzOpen }
+    name: fuzz (${{ matrix.target }})
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Fuzz
+        run: go test ${{ matrix.package }} -run='^$' -fuzz='^${{ matrix.target }}$' -fuzztime=30s
+
   docker:
     runs-on: ubuntu-latest
     steps:
