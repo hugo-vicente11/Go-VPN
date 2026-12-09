@@ -41,7 +41,7 @@ func privateKey(t *testing.T, s string) *identity.PrivateKey {
 func initiatorHandshake(t *testing.T) *Handshake {
 	t.Helper()
 	bob := privateKey(t, bobPrivate).PublicKey()
-	return NewHandshake(privateKey(t, alicePrivate), bob)
+	return NewHandshake(privateKey(t, alicePrivate), bob, [32]byte{})
 }
 
 // createTestInitiation creates an initiation message with the fixed ephemeral
@@ -160,7 +160,7 @@ func TestCreateInitiationRejectsLowOrderKey(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewPublicKey: %v", err)
 	}
-	h := NewHandshake(privateKey(t, alicePrivate), zero)
+	h := NewHandshake(privateKey(t, alicePrivate), zero, [32]byte{})
 
 	if _, err := h.createInitiationWith(privateKey(t, ephemeralPrivate), testTime, testIndex); err == nil {
 		t.Fatal("createInitiationWith accepted an all-zero responder key")
@@ -203,7 +203,7 @@ func TestCreateInitiation(t *testing.T) {
 func responderHandshake(t *testing.T) *Handshake {
 	t.Helper()
 	alice := privateKey(t, alicePrivate).PublicKey()
-	return NewHandshake(privateKey(t, bobPrivate), alice)
+	return NewHandshake(privateKey(t, bobPrivate), alice, [32]byte{})
 }
 
 // TestConsumeInitiation checks that Bob accepts Alice's message and ends in
@@ -268,10 +268,10 @@ func TestConsumeInitiationRejects(t *testing.T) {
 	valid := createTestInitiation(t, initiatorHandshake(t))
 
 	// forAnotherResponder is Alice's message to Charlie instead of Bob.
-	forAnotherResponder := createTestInitiation(t, NewHandshake(privateKey(t, alicePrivate), charlie.PublicKey()))
+	forAnotherResponder := createTestInitiation(t, NewHandshake(privateKey(t, alicePrivate), charlie.PublicKey(), [32]byte{}))
 	// fromUnknownPeer is Charlie's message to Bob: Charlie knows Bob's key,
 	// but Bob expects Alice.
-	fromUnknownPeer := createTestInitiation(t, NewHandshake(charlie, bobPublic))
+	fromUnknownPeer := createTestInitiation(t, NewHandshake(charlie, bobPublic, [32]byte{}))
 
 	// older is Alice's message from a second before testTime.
 	older, err := initiatorHandshake(t).createInitiationWith(privateKey(t, ephemeralPrivate), testTime.Add(-time.Second), testIndex)
@@ -687,6 +687,54 @@ func TestHandshake(t *testing.T) {
 	}
 }
 
+// knownAnswer holds the values that testdata/handshake_vectors.py prints for
+// one preshared key, in hex.
+type knownAnswer struct {
+	initiation           string
+	response             string
+	initiatorToResponder string
+	responderToInitiator string
+}
+
+// checkKnownAnswer runs the handshake between alice and bob with the fixed
+// ephemeral keys, indices and time, and checks every message and both
+// transport keys against want.
+func checkKnownAnswer(t *testing.T, alice, bob *Handshake, want knownAnswer) {
+	t.Helper()
+
+	initiation := createTestInitiation(t, alice)
+	if got := hex.EncodeToString(initiation[:]); got != want.initiation {
+		t.Fatalf("initiation:\n got %s\nwant %s", got, want.initiation)
+	}
+	if err := bob.ConsumeInitiation(initiation[:]); err != nil {
+		t.Fatalf("ConsumeInitiation: %v", err)
+	}
+
+	response := createTestResponse(t, bob)
+	if got := hex.EncodeToString(response[:]); got != want.response {
+		t.Fatalf("response:\n got %s\nwant %s", got, want.response)
+	}
+	if err := alice.ConsumeResponse(response[:]); err != nil {
+		t.Fatalf("ConsumeResponse: %v", err)
+	}
+
+	initiatorToResponder, responderToInitiator := alice.state.deriveTransportKeys()
+	if got := hex.EncodeToString(initiatorToResponder[:]); got != want.initiatorToResponder {
+		t.Errorf("initiatorToResponder = %s, want %s", got, want.initiatorToResponder)
+	}
+	if got := hex.EncodeToString(responderToInitiator[:]); got != want.responderToInitiator {
+		t.Errorf("responderToInitiator = %s, want %s", got, want.responderToInitiator)
+	}
+}
+
+// wantInitiation is the initiation message of both known-answer tests. The
+// preshared key only enters the handshake in the response (the "psk2" in
+// Noise_IKpsk2), so the initiation is the same with and without one.
+const wantInitiation = "01000000040302018f40c5adb68f25624ae5b214ea767a6ec94d829d3d7b5e1ad1ba6f3e2138285f" +
+	"a6766329390656afa10f82819b732869ef96ee45b4fe4fc362db07b74cfc749ae66606f5fbeca63673" +
+	"d75505b7d68d8f290d458109520623a5642f7c468a1094b05bf240bd7d3c8052219fdaa70acba19730" +
+	"d1ef61cb6db683daa64200000000000000000000000000000000"
+
 // TestHandshakeKnownAnswer checks the whole handshake against the values that
 // testdata/handshake_vectors.py computes: an independent implementation,
 // written from the whitepaper, with the same fixed keys, indices and time and
@@ -694,42 +742,97 @@ func TestHandshake(t *testing.T) {
 // catches a mistake they share, such as a wrong constant or a step out of
 // order, which would break the handshake with any other WireGuard peer.
 func TestHandshakeKnownAnswer(t *testing.T) {
-	const (
-		wantInitiation = "01000000040302018f40c5adb68f25624ae5b214ea767a6ec94d829d3d7b5e1ad1ba6f3e2138285f" +
-			"a6766329390656afa10f82819b732869ef96ee45b4fe4fc362db07b74cfc749ae66606f5fbeca63673" +
-			"d75505b7d68d8f290d458109520623a5642f7c468a1094b05bf240bd7d3c8052219fdaa70acba19730" +
-			"d1ef61cb6db683daa64200000000000000000000000000000000"
-		wantResponse = "020000000807060504030201358072d6365880d1aeea329adf9121383851ed21a28e3b75e965d0d2" +
+	checkKnownAnswer(t, initiatorHandshake(t), responderHandshake(t), knownAnswer{
+		initiation: wantInitiation,
+		response: "020000000807060504030201358072d6365880d1aeea329adf9121383851ed21a28e3b75e965d0d2" +
 			"cd1662541df3b8c407577031807119a1502e36f75db07c27b709829f137d805c409b069000000000" +
-			"000000000000000000000000"
-		wantInitiatorToResponder = "35d8fc4c09c91e60f9797fe771cf57b17d88c579b53728664db4b46014116f8c"
-		wantResponderToInitiator = "cbf246d70fe49f90537537bbeb24e45c83b4459563e5288ec4d0f927384e7ecc"
-	)
+			"000000000000000000000000",
+		initiatorToResponder: "35d8fc4c09c91e60f9797fe771cf57b17d88c579b53728664db4b46014116f8c",
+		responderToInitiator: "cbf246d70fe49f90537537bbeb24e45c83b4459563e5288ec4d0f927384e7ecc",
+	})
+}
 
-	alice, bob := initiatorHandshake(t), responderHandshake(t)
+// testPSK is the preshared key of the tests that use one: the bytes 0x40 to
+// 0x5f, the same as psk in testdata/handshake_vectors.py.
+var testPSK = [32]byte{
+	0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4a, 0x4b, 0x4c, 0x4d, 0x4e, 0x4f,
+	0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x5b, 0x5c, 0x5d, 0x5e, 0x5f,
+}
 
-	initiation := createTestInitiation(t, alice)
-	if got := hex.EncodeToString(initiation[:]); got != wantInitiation {
-		t.Fatalf("initiation:\n got %s\nwant %s", got, wantInitiation)
-	}
-	if err := bob.ConsumeInitiation(initiation[:]); err != nil {
-		t.Fatalf("ConsumeInitiation: %v", err)
+// pskHandshakes returns Alice's and Bob's handshakes, made with NewHandshake
+// and the preshared keys alicePSK and bobPSK.
+func pskHandshakes(t *testing.T, alicePSK, bobPSK [32]byte) (alice, bob *Handshake) {
+	t.Helper()
+	alicePriv, bobPriv := privateKey(t, alicePrivate), privateKey(t, bobPrivate)
+	return NewHandshake(alicePriv, bobPriv.PublicKey(), alicePSK), NewHandshake(bobPriv, alicePriv.PublicKey(), bobPSK)
+}
+
+// TestHandshakeKnownAnswerWithPSK is TestHandshakeKnownAnswer with testPSK on
+// both sides. Without it, a preshared key mixed in at the wrong step, or with
+// the wrong KDF, would go unnoticed: both Go sides would make the same
+// mistake and still agree.
+func TestHandshakeKnownAnswerWithPSK(t *testing.T) {
+	alice, bob := pskHandshakes(t, testPSK, testPSK)
+	checkKnownAnswer(t, alice, bob, knownAnswer{
+		initiation: wantInitiation,
+		response: "020000000807060504030201358072d6365880d1aeea329adf9121383851ed21a28e3b75e965d0d2" +
+			"cd1662545f4af30a68ff52f5b776a1ded211e68b88c80031da753b605896c3953a686b8500000000" +
+			"000000000000000000000000",
+		initiatorToResponder: "fe536e690d0033c35159ca1d1af4144f4db2bbc50a89063376b84a4948b9e6b3",
+		responderToInitiator: "00db361fa11f14e79ebe621b995928f2aef8b006c790a49fd46d8e019bedc007",
+	})
+}
+
+// TestHandshakeWithPSK runs the handshake through the public methods with the
+// preshared keys given to NewHandshake. With the same key on both sides, the
+// sessions work. With different keys, Bob still accepts the initiation, which
+// does not use the key, but Alice rejects the response, so no session starts.
+func TestHandshakeWithPSK(t *testing.T) {
+	otherPSK := testPSK
+	otherPSK[31] ^= 0x01
+
+	tests := []struct {
+		name             string
+		alicePSK, bobPSK [32]byte
+		wantErr          error
+	}{
+		{"both without", [32]byte{}, [32]byte{}, nil},
+		{"same key", testPSK, testPSK, nil},
+		{"different keys", testPSK, otherPSK, errDecrypt},
+		{"only the initiator", testPSK, [32]byte{}, errDecrypt},
+		{"only the responder", [32]byte{}, testPSK, errDecrypt},
 	}
 
-	response := createTestResponse(t, bob)
-	if got := hex.EncodeToString(response[:]); got != wantResponse {
-		t.Fatalf("response:\n got %s\nwant %s", got, wantResponse)
-	}
-	if err := alice.ConsumeResponse(response[:]); err != nil {
-		t.Fatalf("ConsumeResponse: %v", err)
-	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			alice, bob := pskHandshakes(t, tc.alicePSK, tc.bobPSK)
 
-	initiatorToResponder, responderToInitiator := alice.state.deriveTransportKeys()
-	if got := hex.EncodeToString(initiatorToResponder[:]); got != wantInitiatorToResponder {
-		t.Errorf("initiatorToResponder = %s, want %s", got, wantInitiatorToResponder)
-	}
-	if got := hex.EncodeToString(responderToInitiator[:]); got != wantResponderToInitiator {
-		t.Errorf("responderToInitiator = %s, want %s", got, wantResponderToInitiator)
+			initiation, err := alice.CreateInitiation()
+			if err != nil {
+				t.Fatalf("CreateInitiation: %v", err)
+			}
+			if err := bob.ConsumeInitiation(initiation); err != nil {
+				t.Fatalf("ConsumeInitiation: %v", err)
+			}
+			response, err := bob.CreateResponse()
+			if err != nil {
+				t.Fatalf("CreateResponse: %v", err)
+			}
+
+			err = alice.ConsumeResponse(response)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("ConsumeResponse error = %v, want %v", err, tc.wantErr)
+			}
+			if tc.wantErr != nil {
+				if _, err := alice.NewSession(); !errors.Is(err, errUnfinishedHandshake) {
+					t.Errorf("NewSession after a rejected response: error = %v, want %v", err, errUnfinishedHandshake)
+				}
+				return
+			}
+
+			aliceIndex, bobIndex := alice.localIndex, bob.localIndex
+			checkSessions(t, newTestSession(t, alice), newTestSession(t, bob), aliceIndex, bobIndex)
+		})
 	}
 }
 

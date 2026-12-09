@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Reference values for TestHandshakeKnownAnswer in handshake_test.go.
+"""Reference values for TestHandshakeKnownAnswer and
+TestHandshakeKnownAnswerWithPSK in handshake_test.go.
 
 This is an independent implementation of the WireGuard handshake, written
 from section 5.4 of the whitepaper and not from the Go code, so that a
@@ -177,10 +178,9 @@ def self_test():
 # --- The handshake ------------------------------------------------------------
 
 
-def main():
-    self_test()
-
-    # The same fixed inputs as handshake_test.go.
+def handshake(q: bytes):
+    """Run the handshake with the fixed inputs of handshake_test.go and the
+    preshared key q, and return both messages and both transport keys."""
     alice_priv = base64.b64decode("dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo=")
     bob_priv = base64.b64decode("XasIfmJKikt54X+Lg4AO5m87sSkmGLb9HC+LJ/+I4Os=")
     ei_priv = base64.b64decode("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=")
@@ -188,7 +188,6 @@ def main():
     initiator_index = 0x01020304
     responder_index = 0x05060708
     unix_seconds = 1795348800  # 2026-11-22 12:00:00 UTC
-    q = b"\x00" * 32  # no preshared key
 
     si_pub, sr_pub = public_key(alice_priv), public_key(bob_priv)
     ei_pub, er_pub = public_key(ei_priv), public_key(er_priv)
@@ -228,10 +227,25 @@ def main():
     # Section 5.4.5: the transport keys.
     send_i, recv_i = KDF(2, c, b"")
 
-    print("initiation:", msg1.hex())
-    print("response:  ", msg2.hex())
-    print("initiator to responder:", send_i.hex())
-    print("responder to initiator:", recv_i.hex())
+    return msg1, msg2, send_i, recv_i
+
+
+def main():
+    self_test()
+
+    # No preshared key: all zeros, as in WireGuard.
+    no_psk = b"\x00" * 32
+    # psk is testPSK in handshake_test.go: the bytes 0x40 to 0x5f.
+    psk = bytes(range(0x40, 0x60))
+    assert base64.b64encode(psk) == b"QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl8="
+
+    for name, q in (("no preshared key", no_psk), ("with preshared key", psk)):
+        msg1, msg2, send_i, recv_i = handshake(q)
+        print(f"--- {name}")
+        print("initiation:", msg1.hex())
+        print("response:  ", msg2.hex())
+        print("initiator to responder:", send_i.hex())
+        print("responder to initiator:", recv_i.hex())
 
 
 if __name__ == "__main__":

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"io/fs"
@@ -131,6 +132,72 @@ const (
 	alicePublic  = "hSDwCYkwp1R0i33ctD73Wg2/Og0mOBr066SpjqqbTmo="
 )
 
+// testPSKFileContent is a preshared key file as govpn genpsk writes it: the
+// bytes 0x40 to 0x5f in base64, with a trailing newline.
+const testPSKFileContent = "QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl8=\n"
+
+// TestLoadPresharedKey checks that loadPresharedKey reads a valid file, and
+// that it refuses files others can read, missing files and invalid keys with
+// an error that names the file.
+func TestLoadPresharedKey(t *testing.T) {
+	var want [32]byte
+	for i := range want {
+		want[i] = byte(0x40 + i)
+	}
+	zero := base64.StdEncoding.EncodeToString(make([]byte, 32)) + "\n"
+
+	tests := []struct {
+		name    string
+		content string // file content; empty means the file is not created
+		mode    os.FileMode
+		wantErr string // substring the error must contain; empty means success
+	}{
+		{"valid", testPSKFileContent, 0o600, ""},
+		{"group readable", testPSKFileContent, 0o640, "chmod 600"},
+		{"world readable", testPSKFileContent, 0o644, "chmod 600"},
+		{"missing", "", 0, "no such file"},
+		{"garbage", "not a key", 0o600, "not valid base64"},
+		{"all zeros", zero, 0o600, "all zeros"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "preshared.key")
+			if tc.content != "" {
+				if err := os.WriteFile(path, []byte(tc.content), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				// WriteFile's mode is reduced by the umask, so set it explicitly.
+				if err := os.Chmod(path, tc.mode); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			got, err := loadPresharedKey(path)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("loadPresharedKey: %v", err)
+				}
+				if got != want {
+					t.Errorf("loadPresharedKey = %x, want %x", got, want)
+				}
+				return
+			}
+
+			if err == nil {
+				t.Fatalf("loadPresharedKey returned nil error, want one containing %q", tc.wantErr)
+			}
+			if msg := err.Error(); !strings.Contains(msg, tc.wantErr) {
+				t.Errorf("loadPresharedKey error = %q, want it to contain %q", msg, tc.wantErr)
+			}
+			// Every error must name the file, so the user knows which one to fix.
+			if msg := err.Error(); !strings.Contains(msg, path) {
+				t.Errorf("loadPresharedKey error = %q, want it to name %s", msg, path)
+			}
+		})
+	}
+}
+
 // errWrite is the error failingWriter returns.
 var errWrite = errors.New("write failed")
 
@@ -168,6 +235,50 @@ func TestGenkey(t *testing.T) {
 func TestGenkeyIsRandom(t *testing.T) {
 	if a, b := runGenkey(t), runGenkey(t); a == b {
 		t.Errorf("genkey wrote %q twice", a)
+	}
+}
+
+// runGenPSK calls genPSK and returns what it wrote, failing the test on
+// error.
+func runGenPSK(t *testing.T) string {
+	t.Helper()
+	var out bytes.Buffer
+	if err := genPSK(&out); err != nil {
+		t.Fatalf("genPSK: %v", err)
+	}
+	return out.String()
+}
+
+// TestGenPSK checks that genPSK writes one line: a preshared key in standard
+// base64 with padding, 44 characters for 32 bytes, the same format as
+// wg genpsk, which ParsePresharedKey reads back with its newline.
+func TestGenPSK(t *testing.T) {
+	out := runGenPSK(t)
+
+	psk, ok := strings.CutSuffix(out, "\n")
+	if !ok {
+		t.Fatalf("genPSK wrote %q, want it to end with a newline", out)
+	}
+	if len(psk) != 44 {
+		t.Errorf("genPSK wrote %d characters before the newline, want 44", len(psk))
+	}
+	raw, err := base64.StdEncoding.DecodeString(psk)
+	if err != nil {
+		t.Fatalf("genPSK wrote %q, not standard base64: %v", psk, err)
+	}
+	if len(raw) != 32 {
+		t.Errorf("genPSK wrote %d bytes, want 32", len(raw))
+	}
+	if _, err := identity.ParsePresharedKey(out); err != nil {
+		t.Errorf("ParsePresharedKey(genPSK output): %v", err)
+	}
+}
+
+// TestGenPSKIsRandom checks that two calls give different keys, so genPSK
+// does not write a fixed or zero key.
+func TestGenPSKIsRandom(t *testing.T) {
+	if a, b := runGenPSK(t), runGenPSK(t); a == b {
+		t.Errorf("genPSK wrote %q twice", a)
 	}
 }
 
@@ -231,7 +342,7 @@ func TestPubkeyRejectsInvalidKey(t *testing.T) {
 	}
 }
 
-// TestWriteErrors checks that genkey and pubkey report a failed write, so a
+// TestWriteErrors checks that genkey, genPSK and pubkey report a failed write, so a
 // user does not end up with an empty key file and no error.
 func TestWriteErrors(t *testing.T) {
 	tests := []struct {
@@ -239,6 +350,7 @@ func TestWriteErrors(t *testing.T) {
 		run  func() error
 	}{
 		{"genkey", func() error { return genkey(failingWriter{}) }},
+		{"genPSK", func() error { return genPSK(failingWriter{}) }},
 		{"pubkey", func() error { return pubkey(strings.NewReader(alicePrivate), failingWriter{}) }},
 	}
 
@@ -668,7 +780,7 @@ func newKey(t *testing.T) *identity.PrivateKey {
 func newHandshakePair(t *testing.T) (local, peer *noise.Handshake) {
 	t.Helper()
 	localKey, peerKey := newKey(t), newKey(t)
-	return noise.NewHandshake(localKey, peerKey.PublicKey()), noise.NewHandshake(peerKey, localKey.PublicKey())
+	return noise.NewHandshake(localKey, peerKey.PublicKey(), [32]byte{}), noise.NewHandshake(peerKey, localKey.PublicKey(), [32]byte{})
 }
 
 // checkTunnel fails the test unless forward and s work as the two ends of a
@@ -740,9 +852,9 @@ func TestForwardFinishesHandshake(t *testing.T) {
 // session, and goes on.
 func TestForwardDropsInvalidHandshakeMessages(t *testing.T) {
 	localKey, peerKey := newKey(t), newKey(t)
-	ft := startForwardWith(t, noise.NewHandshake(localKey, peerKey.PublicKey()))
+	ft := startForwardWith(t, noise.NewHandshake(localKey, peerKey.PublicKey(), [32]byte{}))
 
-	initiation, err := noise.NewHandshake(peerKey, localKey.PublicKey()).CreateInitiation()
+	initiation, err := noise.NewHandshake(peerKey, localKey.PublicKey(), [32]byte{}).CreateInitiation()
 	if err != nil {
 		t.Fatalf("CreateInitiation: %v", err)
 	}
@@ -751,7 +863,7 @@ func TestForwardDropsInvalidHandshakeMessages(t *testing.T) {
 
 	// A stranger knows forward's public key, so its initiation passes mac1,
 	// but its static key is not the configured peer's.
-	stranger := noise.NewHandshake(newKey(t), localKey.PublicKey())
+	stranger := noise.NewHandshake(newKey(t), localKey.PublicKey(), [32]byte{})
 	strangerInitiation, err := stranger.CreateInitiation()
 	if err != nil {
 		t.Fatalf("CreateInitiation: %v", err)
@@ -936,7 +1048,7 @@ func newOrderedHandshakePair(t *testing.T, localWins bool) (local, peer *noise.H
 	if (bytes.Compare(a.PublicKey().Bytes(), b.PublicKey().Bytes()) > 0) != localWins {
 		a, b = b, a
 	}
-	return noise.NewHandshake(a, b.PublicKey()), noise.NewHandshake(b, a.PublicKey())
+	return noise.NewHandshake(a, b.PublicKey(), [32]byte{}), noise.NewHandshake(b, a.PublicKey(), [32]byte{})
 }
 
 // TestForwardCrossedHandshakeWinner checks that a peer waiting for the
@@ -1061,6 +1173,66 @@ func TestForwardTwoPeers(t *testing.T) {
 
 	deliver(t, a, b, "from a")
 	deliver(t, b, a, "from b")
+}
+
+// checkNotDelivered puts packet on from's device for a while, as deliver does,
+// and fails the test if it ever comes out of to's device.
+func checkNotDelivered(t *testing.T, from, to *forwardTest, packet string) {
+	t.Helper()
+	deadline := time.After(200 * time.Millisecond)
+	for {
+		from.dev.put(t, []byte(packet))
+		select {
+		case got := <-to.dev.out:
+			t.Fatalf("device got %q, want nothing", got)
+		case <-time.After(20 * time.Millisecond):
+		case <-deadline:
+			return
+		}
+	}
+}
+
+// TestForwardTwoPeersPresharedKey runs two linked forwards, as in
+// TestForwardTwoPeers, with the preshared keys that run passes to
+// NewHandshake. With the same key, packets get through. With different keys,
+// or a key on one side only, every handshake fails, so no packet ever does.
+func TestForwardTwoPeersPresharedKey(t *testing.T) {
+	var psk, otherPSK [32]byte
+	for i := range psk {
+		psk[i] = byte(0x40 + i)
+	}
+	otherPSK = psk
+	otherPSK[31] ^= 0x01
+
+	tests := []struct {
+		name       string
+		pskA, pskB [32]byte
+		wantTunnel bool
+	}{
+		{"same key", psk, psk, true},
+		{"different keys", psk, otherPSK, false},
+		{"key on one side only", psk, [32]byte{}, false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			keyA, keyB := newKey(t), newKey(t)
+			ha := noise.NewHandshake(keyA, keyB.PublicKey(), tc.pskA)
+			hb := noise.NewHandshake(keyB, keyA.PublicKey(), tc.pskB)
+			a := launchForward(t, &peerState{handshake: ha, retryInterval: time.Hour}, nil)
+			b := launchForward(t, &peerState{handshake: hb, retryInterval: time.Hour}, nil)
+			link(t, a, b)
+			link(t, b, a)
+
+			if tc.wantTunnel {
+				deliver(t, a, b, "from a")
+				deliver(t, b, a, "from b")
+				return
+			}
+			checkNotDelivered(t, a, b, "from a")
+			checkNotDelivered(t, b, a, "from b")
+		})
+	}
 }
 
 // TestForwardWinnerAnswersWhenNotInitiating checks that the tie rule applies

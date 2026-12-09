@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	crand "crypto/rand"
+	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"flag"
@@ -59,6 +61,13 @@ func main() {
 				log.Fatal(err)
 			}
 			return
+
+		case "genpsk":
+			checkNoArgs("genpsk", "genpsk")
+			if err := genPSK(os.Stdout); err != nil {
+				log.Fatal(err)
+			}
+			return
 		}
 	}
 
@@ -70,6 +79,7 @@ func main() {
 	flag.TextVar(&address, "address", netip.Prefix{}, "tunnel address of this peer, as `ip/len` (e.g. 10.0.0.1/24)")
 	peerPublicKey := flag.String("peer-public-key", "", "the peer's public `key`, in base64, as govpn pubkey writes it")
 	privateKeyPath := flag.String("private-key-file", "", "`path` to the base64 private key file, readable only by its owner")
+	presharedKeyPath := flag.String("preshared-key-file", "", "optional `path` to the base64 preshared key file, as govpn genpsk writes it, readable only by its owner; both peers need the same key")
 
 	flag.Usage = func() {
 		w := flag.CommandLine.Output()
@@ -77,11 +87,13 @@ func main() {
 other peers.
 
 Usage:
-  govpn -peer ip:port -address ip/len -private-key-file path -peer-public-key key [-port port]
+  govpn -peer ip:port -address ip/len -private-key-file path -peer-public-key key [-preshared-key-file path] [-port port]
   (umask 077; govpn genkey > private.key)
   govpn pubkey < private.key > public.key
+  (umask 077; govpn genpsk > preshared.key)
 
 genkey writes a new private key; pubkey reads one and writes its public key.
+genpsk writes a new preshared key, which both peers must be given.
 
 Example (two-namespace lab, see scripts/lab-up.sh):
   (umask 077; ./bin/govpn genkey > a.key; ./bin/govpn genkey > b.key)
@@ -125,7 +137,7 @@ Flags:
 		flagErrorf("-port must be between 1 and 65535, got %d", *port)
 	}
 
-	if err := run(*port, peer, address, *privateKeyPath, peerPublic); err != nil {
+	if err := run(*port, peer, address, *privateKeyPath, *presharedKeyPath, peerPublic); err != nil {
 		log.Fatal(err)
 	}
 
@@ -153,7 +165,7 @@ func flagErrorf(format string, args ...any) {
 	os.Exit(2)
 }
 
-func run(port int, peer netip.AddrPort, addr netip.Prefix, privateKeyFile string, peerPublic *identity.PublicKey) error {
+func run(port int, peer netip.AddrPort, addr netip.Prefix, privateKeyFile, presharedKeyFile string, peerPublic *identity.PublicKey) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -166,7 +178,15 @@ func run(port int, peer netip.AddrPort, addr netip.Prefix, privateKeyFile string
 		return err
 	}
 
-	handshake := noise.NewHandshake(key, peerPublic)
+	var psk [32]byte
+	if presharedKeyFile != "" {
+		psk, err = loadPresharedKey(presharedKeyFile)
+		if err != nil {
+			return err
+		}
+	}
+
+	handshake := noise.NewHandshake(key, peerPublic, psk)
 
 	// Create TUN interface
 	dev, err := tun.New()
@@ -227,10 +247,11 @@ func checkPeerPublicKey(private *identity.PrivateKey, peer *identity.PublicKey) 
 	return nil
 }
 
-// loadPrivateKey reads this peer's private key from the file at path. It
-// refuses files that group or others can access, because anyone who can read
-// the key can pretend to be this peer.
-func loadPrivateKey(path string) (*identity.PrivateKey, error) {
+// readSecretFile returns the contents of the file at path, which holds a
+// secret such as a key, without parsing them. It refuses files that group or
+// others can access, because anyone who can read the secret can use it. Every
+// error names the file, so the user knows which one to fix.
+func readSecretFile(path string) ([]byte, error) {
 	// Check and read the same open file, so it cannot be swapped in between.
 	f, err := os.Open(path)
 	if err != nil {
@@ -253,12 +274,42 @@ func loadPrivateKey(path string) (*identity.PrivateKey, error) {
 		return nil, fmt.Errorf("reading key file: %w", err)
 	}
 
+	return fileContents, nil
+}
+
+// loadPrivateKey reads this peer's private key from the file at path. It
+// refuses files that group or others can access, because anyone who can read
+// the key can pretend to be this peer.
+func loadPrivateKey(path string) (*identity.PrivateKey, error) {
+	fileContents, err := readSecretFile(path)
+	if err != nil {
+		return nil, err
+	}
+
 	key, err := identity.ParsePrivateKey(string(fileContents))
 	if err != nil {
 		return nil, fmt.Errorf("key file %s: %w", path, err)
 	}
 
 	return key, nil
+}
+
+// loadPresharedKey reads the preshared key from the file at path, in the
+// format govpn genpsk writes. Like loadPrivateKey, it refuses files that group
+// or others can access. It also refuses a key of all zeros, which would mean
+// no preshared key at all.
+func loadPresharedKey(path string) ([32]byte, error) {
+	fileContents, err := readSecretFile(path)
+	if err != nil {
+		return [32]byte{}, err
+	}
+
+	psk, err := identity.ParsePresharedKey(string(fileContents))
+	if err != nil {
+		return [32]byte{}, fmt.Errorf("preshared key file %s: %w", path, err)
+	}
+
+	return psk, nil
 }
 
 // genkey writes a new private key to w, in base64 followed by a newline,
@@ -274,6 +325,21 @@ func genkey(w io.Writer) error {
 		return fmt.Errorf("writing private key: %w", err)
 	}
 
+	return nil
+}
+
+// genPSK writes a new preshared key to w, in base64 followed by a newline.
+func genPSK(w io.Writer) error {
+	var psk [32]byte
+	_, err := crand.Read(psk[:])
+	if err != nil {
+		return err
+	}
+
+	_, err = fmt.Fprintln(w, base64.StdEncoding.EncodeToString(psk[:]))
+	if err != nil {
+		return fmt.Errorf("writing preshared key: %w", err)
+	}
 	return nil
 }
 

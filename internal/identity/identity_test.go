@@ -206,14 +206,15 @@ func TestPublicKeyBytesIsCopy(t *testing.T) {
 	}
 }
 
-// parsers runs a test against both Parse functions, which accept the same
-// format.
+// parsers runs a test against the three Parse functions, which accept the
+// same format.
 var parsers = []struct {
 	name  string
 	parse func(string) error
 }{
 	{"ParsePrivateKey", func(s string) error { _, err := ParsePrivateKey(s); return err }},
 	{"ParsePublicKey", func(s string) error { _, err := ParsePublicKey(s); return err }},
+	{"ParsePresharedKey", func(s string) error { _, err := ParsePresharedKey(s); return err }},
 }
 
 func TestParseIgnoresWhitespace(t *testing.T) {
@@ -264,6 +265,54 @@ func TestParsePrivateKeyErrorHidesKey(t *testing.T) {
 		}
 		if strings.Contains(err.Error(), key[:8]) {
 			t.Errorf("ParsePrivateKey error %q contains the key", err)
+		}
+	}
+}
+
+// testPresharedKey is the bytes 0x40 to 0x5f in base64, the same preshared
+// key as the noise tests use.
+const testPresharedKey = "QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl8="
+
+// TestParsePresharedKey checks that ParsePresharedKey returns the bytes that
+// the base64 encodes, in order.
+func TestParsePresharedKey(t *testing.T) {
+	var want [32]byte
+	for i := range want {
+		want[i] = byte(0x40 + i)
+	}
+
+	got, err := ParsePresharedKey(testPresharedKey)
+	if err != nil {
+		t.Fatalf("ParsePresharedKey: %v", err)
+	}
+	if got != want {
+		t.Errorf("ParsePresharedKey = %x, want %x", got, want)
+	}
+}
+
+// TestParsePresharedKeyRejectsZero checks that a key of zeros, which the
+// handshake treats as no key at all, is rejected, also with a trailing
+// newline as a key file has.
+func TestParsePresharedKeyRejectsZero(t *testing.T) {
+	zero := base64.StdEncoding.EncodeToString(make([]byte, 32))
+
+	for _, s := range []string{zero, zero + "\n"} {
+		if _, err := ParsePresharedKey(s); !errors.Is(err, errZeroPresharedKey) {
+			t.Errorf("ParsePresharedKey(%q) error = %v, want %v", s, err, errZeroPresharedKey)
+		}
+	}
+}
+
+// TestParsePresharedKeyErrorHidesKey checks that when a preshared key is
+// almost valid, the error does not repeat it, so it cannot end up in a log.
+func TestParsePresharedKeyErrorHidesKey(t *testing.T) {
+	for _, s := range []string{testPresharedKey + "!", testPresharedKey[:40]} {
+		_, err := ParsePresharedKey(s)
+		if err == nil {
+			t.Fatalf("ParsePresharedKey(%q): no error", s)
+		}
+		if strings.Contains(err.Error(), testPresharedKey[:8]) {
+			t.Errorf("ParsePresharedKey error %q contains the key", err)
 		}
 	}
 }
