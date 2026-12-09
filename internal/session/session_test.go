@@ -26,7 +26,7 @@ var (
 // newTestSession returns a Session that uses key and testIndex in both
 // directions, so it can open its own messages. It fails the test if the
 // Session cannot be created.
-func newTestSession(t *testing.T, key Key) *Session {
+func newTestSession(t testing.TB, key Key) *Session {
 	t.Helper()
 	return newSession(t, key, key, testIndex, testIndex)
 }
@@ -34,7 +34,7 @@ func newTestSession(t *testing.T, key Key) *Session {
 // newSession returns a Session that seals with send and remoteIndex, and
 // opens with recv and localIndex. It fails the test if the Session cannot be
 // created.
-func newSession(t *testing.T, send, recv Key, remoteIndex, localIndex uint32) *Session {
+func newSession(t testing.TB, send, recv Key, remoteIndex, localIndex uint32) *Session {
 	t.Helper()
 	s, err := New(send, recv, remoteIndex, localIndex)
 	if err != nil {
@@ -44,7 +44,7 @@ func newSession(t *testing.T, send, recv Key, remoteIndex, localIndex uint32) *S
 }
 
 // seal seals packet with s, failing the test on error.
-func seal(t *testing.T, s *Session, packet []byte) []byte {
+func seal(t testing.TB, s *Session, packet []byte) []byte {
 	t.Helper()
 	msg, err := s.Seal(nil, packet)
 	if err != nil {
@@ -69,6 +69,34 @@ func TestSealOpenRoundTrip(t *testing.T) {
 	if !bytes.Equal(got, packet) {
 		t.Errorf("Open = %q, want %q", got, packet)
 	}
+}
+
+// FuzzOpen gives a new session any bytes as a transport data message. Open
+// must never panic, and must fail with one of its documented errors. Changed
+// bytes cannot forge a Poly1305 tag, so only the sealed message may open.
+func FuzzOpen(f *testing.F) {
+	packet := []byte("hello")
+	valid := seal(f, newTestSession(f, testKey), packet)
+
+	f.Add(valid)
+	f.Add(valid[:HeaderSize])
+	f.Add([]byte{})
+
+	f.Fuzz(func(t *testing.T, b []byte) {
+		got, err := newTestSession(t, testKey).Open(nil, b)
+		if err != nil {
+			for _, want := range []error{ErrShort, ErrType, ErrWrongIndex, ErrAuth, ErrReplay} {
+				if errors.Is(err, want) {
+					return
+				}
+			}
+			t.Fatalf("Open error = %v, want one of the documented errors", err)
+		}
+
+		if !bytes.Equal(b, valid) || !bytes.Equal(got, packet) {
+			t.Fatalf("Open(%x) = %q, want only the sealed message to open", b, got)
+		}
+	})
 }
 
 // TestSealKnownAnswer checks Seal against a message built by hand from the
