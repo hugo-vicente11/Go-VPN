@@ -79,7 +79,7 @@ func main() {
 	flag.TextVar(&address, "address", netip.Prefix{}, "tunnel address of this peer, as `ip/len` (e.g. 10.0.0.1/24)")
 	peerPublicKey := flag.String("peer-public-key", "", "the peer's public `key`, in base64, as govpn pubkey writes it")
 	privateKeyPath := flag.String("private-key-file", "", "`path` to the base64 private key file, readable only by its owner")
-	presharedKeyPath := flag.String("preshared-key-file", "", "`path` to the base64 preshared key file, readable only by its owner")
+	presharedKeyPath := flag.String("preshared-key-file", "", "optional `path` to the base64 preshared key file, as govpn genpsk writes it, readable only by its owner; both peers need the same key")
 
 	flag.Usage = func() {
 		w := flag.CommandLine.Output()
@@ -87,11 +87,13 @@ func main() {
 other peers.
 
 Usage:
-  govpn -peer ip:port -address ip/len -private-key-file path -peer-public-key key [-port port]
+  govpn -peer ip:port -address ip/len -private-key-file path -peer-public-key key [-preshared-key-file path] [-port port]
   (umask 077; govpn genkey > private.key)
   govpn pubkey < private.key > public.key
+  (umask 077; govpn genpsk > preshared.key)
 
 genkey writes a new private key; pubkey reads one and writes its public key.
+genpsk writes a new preshared key, which both peers must be given.
 
 Example (two-namespace lab, see scripts/lab-up.sh):
   (umask 077; ./bin/govpn genkey > a.key; ./bin/govpn genkey > b.key)

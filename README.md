@@ -54,12 +54,13 @@ go build -o bin/govpn ./cmd/govpn
 ## Usage
 
 ```
-govpn -peer ip:port -address ip/len -private-key-file path -peer-public-key key [-port port]
+govpn -peer ip:port -address ip/len -private-key-file path -peer-public-key key [-preshared-key-file path] [-port port]
 govpn genkey
 govpn pubkey
+govpn genpsk
 ```
 
-The first form runs the tunnel. `genkey` and `pubkey` create key pairs (see [Key pairs](#key-pairs)).
+The first form runs the tunnel. `genkey` and `pubkey` create key pairs (see [Key pairs](#key-pairs)). `genpsk` creates an optional preshared key (see [Preshared key](#preshared-key)).
 
 | Flag | Description | Default |
 |---|---|---|
@@ -67,6 +68,7 @@ The first form runs the tunnel. `genkey` and `pubkey` create key pairs (see [Key
 | `-address` | Tunnel address of this peer, with prefix length (e.g. `10.0.0.1/24`). Must be an IPv4 host address, not the network address, and not a `/32`. Required. | none |
 | `-private-key-file` | Path to this peer's private key (see [Key pairs](#key-pairs)). Required. | none |
 | `-peer-public-key` | The other peer's public key, in base64, as `govpn pubkey` writes it. Required. | none |
+| `-preshared-key-file` | Path to the preshared key both peers share (see [Preshared key](#preshared-key)). Optional. | no preshared key |
 | `-port` | Local UDP port to listen on (1 to 65535). | `9000` |
 
 ### Key pairs
@@ -85,6 +87,20 @@ govpn pubkey < private.key > public.key
 Each peer needs its own private key, passed with `-private-key-file`, and the other peer's public key, passed with `-peer-public-key`.
 
 `umask 077` creates `private.key` readable only by its owner. `govpn` refuses to start if the group or others can access the private key file, and prints the `chmod` command that fixes it. Anyone who can read the private key can pretend to be this peer, so never share or commit it: `*.key` and `*.pub` files are ignored by Git and by Docker builds. The public key is not secret.
+
+### Preshared key
+
+A preshared key is an optional secret of 32 random bytes that both peers hold, as in WireGuard. The handshake mixes it into the keys, so both peers must have the same one: if they differ, or only one peer has one, every handshake fails.
+
+It adds a symmetric secret to a handshake that otherwise rests only on X25519. A future quantum computer could break X25519 and decrypt traffic recorded today, but it would also need the preshared key (see [Security](#security)).
+
+Generate one key and give the same file to both peers:
+
+```
+(umask 077; govpn genpsk > preshared.key)
+```
+
+`genpsk` writes the key as standard base64 followed by a newline, the same format as `wg genpsk`. Pass it to each peer with `-preshared-key-file`. Like the private key, the file must be readable only by its owner, and `*.key` files are ignored by Git and by Docker builds. Without the flag, `govpn` uses no preshared key. A file with a key of all zeros is refused, because the handshake treats zeros as no key at all.
 
 ### TUN device
 
@@ -158,6 +174,8 @@ docker compose exec govpn-a ping -c1 10.0.1.1
 
 Follow the logs with `docker compose logs`, and stop everything with `docker compose down`.
 
+The Docker setup runs without a preshared key.
+
 The containers need the `NET_ADMIN` capability and the `/dev/net/tun` device, both already set in the compose file. A peer that exits with an error is restarted automatically.
 
 If the containers keep restarting, check `docker compose logs`:
@@ -192,6 +210,8 @@ sudo ip netns exec A ./bin/govpn -peer 192.168.50.2:9000 -address 10.0.0.1/24 -p
 sudo ip netns exec B ./bin/govpn -peer 192.168.50.1:9000 -address 10.0.0.2/24 -private-key-file b.key -peer-public-key "$(cat a.pub)"
 ```
 
+To also use a preshared key, generate one with `(umask 077; ./bin/govpn genpsk > ab.key)` and add `-preshared-key-file ab.key` to both commands.
+
 Both TUN addresses are in the same subnet, so no routes are needed. In a third terminal, ping across the tunnel:
 
 ```
@@ -213,7 +233,7 @@ sudo ip netns exec A tcpdump -ni vethA -X udp port 9000
 
 The first payloads start with `0100 0000` (a handshake initiation) and `0200 0000` (the response). After that, each payload starts with `0400 0000` (transport data), then the 4-byte receiver index the peer chose, then the 8-byte counter, which starts at 0 and goes up by one with each packet. Everything after that looks random. Without encryption, you would see the inner IPv4 header (starting with `45`) and the `10.0.0.x` addresses instead. Restart one `govpn` and the capture shows a new handshake, a new receiver index and a counter back at 0, with new keys.
 
-If a peer was given the wrong public key for the other, the ping gets no replies, and neither `govpn` prints anything: each one drops the other's handshake messages.
+If a peer was given the wrong public key for the other, or the peers have different preshared keys, the ping gets no replies, and neither `govpn` prints anything: each one drops the other's handshake messages.
 
 Clean up with `sudo ./scripts/lab-down.sh`.
 
@@ -221,9 +241,9 @@ Clean up with `sudo ./scripts/lab-down.sh`.
 
 | Path | Purpose |
 |---|---|
-| `cmd/govpn` | The VPN executable, including the `genkey` and `pubkey` commands |
+| `cmd/govpn` | The VPN executable, including the `genkey`, `pubkey` and `genpsk` commands |
 | `cmd/udptest` | Standalone tool to test the UDP transport |
-| `internal/identity` | X25519 key pairs: generation, parsing, and Diffie-Hellman |
+| `internal/identity` | X25519 key pairs: generation, parsing, and Diffie-Hellman; and preshared key parsing |
 | `internal/noise` | The WireGuard handshake: creates and checks the initiation and response messages, and derives the two transport keys |
 | `internal/session` | Encryption and decryption of tunnel messages, with replay protection |
 | `internal/tun` | TUN device wrapper |
@@ -240,16 +260,16 @@ Each packet is encrypted and authenticated, so a modified or forged packet is dr
 - **New keys on every start.** Each handshake uses fresh ephemeral keys, so a restarted peer never reuses a key and nonce it used before.
 - **Forward secrecy.** The keys of a session cannot be recomputed from the peers' private keys alone, so stealing a private key later does not decrypt traffic recorded earlier.
 - **Peer authentication.** A peer completes the handshake only with the holder of the private key that matches the public key it was given.
+- **Optional preshared key.** With `-preshared-key-file`, the keys also depend on a secret the peers share. Someone who breaks X25519, for example with a future quantum computer, still cannot compute the keys without it. This holds only while the preshared key stays secret: it does not replace the key pairs, and anyone who has it still needs a private key to complete a handshake.
 
 These gaps remain:
 
 - **No rekeying.** A session lasts until a peer restarts. WireGuard starts a new handshake every two minutes, so a stolen session key exposes at most a few minutes of traffic. Here it exposes the whole session.
-- **No preshared key.** WireGuard can mix an optional preshared key into the handshake, as extra protection against a future quantum computer that could break X25519. `govpn` always uses the default, a key of zeros.
 - **No denial-of-service protection.** Anyone who knows a peer's public key can make it process handshake initiations, each one costing a Diffie-Hellman computation. WireGuard answers with cookies when it is under load. `govpn` does not.
 
 ## Limitations
 
-- No rekeying, preshared key, or cookies (see [Security](#security))
+- No rekeying or cookies (see [Security](#security))
 - Point-to-point only (one peer)
 - IPv4 only
 - The TUN MTU assumes the underlying link has a 1500-byte MTU
