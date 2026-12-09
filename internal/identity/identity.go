@@ -7,6 +7,7 @@ import (
 	"crypto/ecdh"
 	"crypto/rand"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"strings"
 )
@@ -63,6 +64,37 @@ func ParsePrivateKey(s string) (*PrivateKey, error) {
 	}
 
 	return &PrivateKey{key: privKey}, nil
+}
+
+// errZeroPresharedKey means the preshared key is all zeros. The handshake
+// treats a key of zeros as no preshared key, so accepting one would look like
+// extra protection without giving any. To run without a preshared key, give
+// none.
+var errZeroPresharedKey = errors.New("identity: preshared key is all zeros")
+
+// ParsePresharedKey decodes a preshared key in standard base64 with padding,
+// the format govpn genpsk and wg genpsk produce. Surrounding whitespace, such
+// as a trailing newline from a key file, is ignored.
+//
+// A preshared key is 32 random bytes that both peers share, Q in the
+// whitepaper. It is not a point on a curve, so any 32 bytes are valid except
+// all zeros, which returns errZeroPresharedKey. Errors never include the key.
+func ParsePresharedKey(s string) ([32]byte, error) {
+	s = strings.TrimSpace(s)
+	raw, err := base64.StdEncoding.DecodeString(s)
+	if err != nil {
+		return [32]byte{}, fmt.Errorf("identity: preshared key is not valid base64: %w", err)
+	}
+
+	if len(raw) != 32 {
+		return [32]byte{}, fmt.Errorf("identity: preshared key is not 32 bytes long: got %d", len(raw))
+	}
+
+	rawArray := [32]byte(raw)
+	if rawArray == [32]byte{} {
+		return [32]byte{}, errZeroPresharedKey
+	}
+	return rawArray, nil
 }
 
 // NewPublicKey returns the public key whose 32 raw bytes are b, the reverse

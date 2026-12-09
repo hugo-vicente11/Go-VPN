@@ -185,7 +185,7 @@ func runGenPSK(t *testing.T) string {
 
 // TestGenPSK checks that genPSK writes one line: a preshared key in standard
 // base64 with padding, 44 characters for 32 bytes, the same format as
-// wg genpsk.
+// wg genpsk, which ParsePresharedKey reads back with its newline.
 func TestGenPSK(t *testing.T) {
 	out := runGenPSK(t)
 
@@ -202,6 +202,9 @@ func TestGenPSK(t *testing.T) {
 	}
 	if len(raw) != 32 {
 		t.Errorf("genPSK wrote %d bytes, want 32", len(raw))
+	}
+	if _, err := identity.ParsePresharedKey(out); err != nil {
+		t.Errorf("ParsePresharedKey(genPSK output): %v", err)
 	}
 }
 
