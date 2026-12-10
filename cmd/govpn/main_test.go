@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io/fs"
 	"net/netip"
 	"os"
@@ -1031,11 +1032,21 @@ func TestForwardStopsInitiatingWithSession(t *testing.T) {
 
 	completeHandshake(t, ft, peer)
 
-	// An initiation already being created when the session arrived can still
-	// be sent, so let it arrive and drop it before checking.
-	time.Sleep(5 * interval)
-	for len(ft.conn.out) > 0 {
-		<-ft.conn.out
+	// The retry loop can check for a session just before the first one is
+	// stored, and send one more initiation after it. forward then waits for
+	// its response and keeps retrying, as it should, so the peer answers
+	// every initiation that arrives for a while, as a real peer would.
+	deadline := time.After(5 * interval)
+	for settled := false; !settled; {
+		select {
+		case msg := <-ft.conn.out:
+			if binary.LittleEndian.Uint32(msg) == noise.InitiationType {
+				ft.conn.out <- msg
+				completeHandshake(t, ft, peer)
+			}
+		case <-deadline:
+			settled = true
+		}
 	}
 
 	select {
@@ -1262,14 +1273,21 @@ func TestForwardWinnerAnswersWhenNotInitiating(t *testing.T) {
 
 // rekeyAsInitiator runs a new handshake with forward as the initiator, while
 // forward already has a session, and returns the peer's new session. The
-// test creates the initiation through ft.state, as forward's retry loop
-// would, and peer answers it. It checks that forward sends the keepalive
-// with the new session.
+// test creates the initiation with forward's handshake, holding its mutex as
+// forward does, and peer answers it. It skips the limit of initiateIfDue on
+// purpose, so a test can rekey several times without waiting for
+// retryInterval, but records the time as initiateIfDue does: otherwise the
+// retry loop, which sees forward waiting for a response, would send a new
+// initiation that replaces this one. It checks that forward sends the
+// keepalive with the new session.
 func rekeyAsInitiator(t *testing.T, ft *forwardTest, peer *noise.Handshake) *session.Session {
 	t.Helper()
-	initiation, err := ft.state.startHandshake()
+	ft.state.mu.Lock()
+	initiation, err := ft.state.handshake.CreateInitiation()
+	ft.state.lastInitiation = time.Now()
+	ft.state.mu.Unlock()
 	if err != nil {
-		t.Fatalf("startHandshake: %v", err)
+		t.Fatalf("CreateInitiation: %v", err)
 	}
 	if err := peer.ConsumeInitiation(initiation); err != nil {
 		t.Fatalf("ConsumeInitiation: %v", err)
@@ -1520,4 +1538,218 @@ func TestForwardInitiatorDropsUnconfirmedNext(t *testing.T) {
 	ft.conn.put(t, sealWith(t, s, "new"))
 	checkPacket(t, ft.dev.take(t), []byte("new"))
 	checkSentWith(t, ft, s, "still the new session")
+}
+
+// The rekey tests below run in a synctest bubble, where time is fake. They
+// call synctest.Wait after giving forward a packet: it returns once every
+// goroutine in the bubble is blocked, so forward has finished with the
+// packet and everything it sends is already on ft.conn.out.
+
+// rekeyInterval is the retryInterval of the rekey tests, the same as
+// govpn's.
+const rekeyInterval = handshakeRetryInterval
+
+// startRekeyingForward starts forward with h, rekeyInterval, and a current
+// session in which forward is the initiator, so the session needs a rekey
+// once it is RekeyAfterTime old.
+func startRekeyingForward(t *testing.T, h *noise.Handshake) *forwardTest {
+	t.Helper()
+	s, peer := newSessionPair(t, 0)
+	state := &peerState{handshake: h, retryInterval: rekeyInterval}
+	state.sessions.Store(&sessionSet{current: s})
+	return launchForward(t, state, peer)
+}
+
+// sent returns everything forward has sent so far, without waiting.
+func sent(ft *forwardTest) [][]byte {
+	var msgs [][]byte
+	for {
+		select {
+		case msg := <-ft.conn.out:
+			msgs = append(msgs, msg)
+		default:
+			return msgs
+		}
+	}
+}
+
+// initiations returns the handshake initiations in msgs.
+func initiations(msgs [][]byte) [][]byte {
+	var found [][]byte
+	for _, msg := range msgs {
+		if len(msg) >= 4 && binary.LittleEndian.Uint32(msg) == noise.InitiationType {
+			found = append(found, msg)
+		}
+	}
+	return found
+}
+
+// sendPackets puts n packets on forward's device, waits until forward has
+// handled them, and returns everything forward sent.
+func sendPackets(t *testing.T, ft *forwardTest, n int) [][]byte {
+	t.Helper()
+	for range n {
+		ft.dev.put(t, []byte("packet"))
+	}
+	synctest.Wait()
+	return sent(ft)
+}
+
+// TestForwardRekeysAfterTime checks that a packet sent with a session that
+// is RekeyAfterTime old makes forward send an initiation after it, and that
+// a packet sent 1ns earlier does not. The packet itself is still sent.
+func TestForwardRekeysAfterTime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		local, _ := newHandshakePair(t)
+		ft := startRekeyingForward(t, local)
+
+		time.Sleep(session.RekeyAfterTime - time.Nanosecond)
+		msgs := sendPackets(t, ft, 1)
+		if len(msgs) != 1 || len(initiations(msgs)) != 0 {
+			t.Fatalf("1ns before RekeyAfterTime: forward sent %d messages, %d of them initiations; want only the packet", len(msgs), len(initiations(msgs)))
+		}
+
+		time.Sleep(time.Nanosecond)
+		msgs = sendPackets(t, ft, 1)
+		if len(msgs) != 2 || len(initiations(msgs)) != 1 {
+			t.Fatalf("at RekeyAfterTime: forward sent %d messages, %d of them initiations; want the packet and one initiation", len(msgs), len(initiations(msgs)))
+		}
+		if got := openAll(t, ft.peer, msgs[0]); got[0] != "packet" {
+			t.Errorf("first message = %q, want the packet, sealed with the old session", got[0])
+		}
+	})
+}
+
+// TestForwardLimitsRekeyInitiations checks that once a rekey is due, many
+// packets give one initiation, and that the next one comes only after
+// retryInterval. The retry loop can send that one too, so the test only
+// counts initiations, whoever sent them.
+func TestForwardLimitsRekeyInitiations(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		local, _ := newHandshakePair(t)
+		ft := startRekeyingForward(t, local)
+
+		time.Sleep(session.RekeyAfterTime)
+		if n := len(initiations(sendPackets(t, ft, 10))); n != 1 {
+			t.Errorf("10 packets once a rekey is due: %d initiations, want 1", n)
+		}
+
+		time.Sleep(rekeyInterval - time.Nanosecond)
+		if n := len(initiations(sendPackets(t, ft, 10))); n != 0 {
+			t.Errorf("1ns before retryInterval: %d initiations, want 0", n)
+		}
+
+		time.Sleep(time.Nanosecond)
+		if n := len(initiations(sendPackets(t, ft, 10))); n != 1 {
+			t.Errorf("at retryInterval: %d initiations, want 1", n)
+		}
+	})
+}
+
+// TestForwardRekeysExpiredSession checks that a packet that cannot be sealed,
+// because the session expired, is dropped and makes forward send an
+// initiation, and that forward goes on: the handshake finishes and the new
+// session works both ways.
+func TestForwardRekeysExpiredSession(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		local, peer := newHandshakePair(t)
+		ft := startRekeyingForward(t, local)
+
+		// No packet is sent before, so no rekey was started in time.
+		time.Sleep(session.RejectAfterTime)
+		msgs := sendPackets(t, ft, 1)
+		if len(msgs) != 1 || len(initiations(msgs)) != 1 {
+			t.Fatalf("with an expired session: forward sent %d messages, %d of them initiations; want only an initiation", len(msgs), len(initiations(msgs)))
+		}
+		select {
+		case err := <-ft.result:
+			t.Fatalf("forward returned %v, want it to go on", err)
+		default:
+		}
+
+		ft.conn.out <- msgs[0]
+		checkTunnel(t, ft, completeHandshake(t, ft, peer))
+	})
+}
+
+// TestForwardRetriesRekeyInitiation checks that when nobody answers the
+// initiation of a rekey, forward sends a new one every retryInterval, even
+// though it still has a current session, and stops once a response arrives.
+func TestForwardRetriesRekeyInitiation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		local, peer := newHandshakePair(t)
+		ft := startRekeyingForward(t, local)
+
+		time.Sleep(session.RekeyAfterTime)
+		first := initiations(sendPackets(t, ft, 1))
+		if len(first) != 1 {
+			t.Fatalf("%d initiations when the rekey is due, want 1", len(first))
+		}
+
+		// The initiation is lost. The retry loop wakes every retryInterval
+		// plus up to a third of it, on its own schedule. It may wake just
+		// before the limit allows a new initiation, and then sends one at
+		// its next wake, so three intervals are enough.
+		time.Sleep(3 * rekeyInterval)
+		synctest.Wait()
+		retries := initiations(sent(ft))
+		if len(retries) == 0 {
+			t.Fatal("no new initiation after the first one was lost")
+		}
+		if bytes.Equal(retries[0], first[0]) {
+			t.Error("forward sent the same initiation again, want a new one")
+		}
+
+		ft.conn.out <- retries[len(retries)-1]
+		completeHandshake(t, ft, peer)
+
+		time.Sleep(3 * rekeyInterval)
+		synctest.Wait()
+		if n := len(sent(ft)); n != 0 {
+			t.Errorf("forward sent %d messages after the rekey finished, want none", n)
+		}
+	})
+}
+
+// TestForwardTwoPeersRekey runs two linked forwards, as govpn runs them, for
+// ten minutes of fake time, with a packet each way every ten seconds. The
+// sessions are replaced several times along the way, and every packet must
+// get through at once: a rekey must not lose any.
+func TestForwardTwoPeersRekey(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ha, hb := newHandshakePair(t)
+		a := launchForward(t, &peerState{handshake: ha, retryInterval: rekeyInterval}, nil)
+		b := launchForward(t, &peerState{handshake: hb, retryInterval: rekeyInterval}, nil)
+		link(t, a, b)
+		link(t, b, a)
+		deliver(t, a, b, "first")
+		deliver(t, b, a, "first")
+
+		seen := map[*session.Session]bool{}
+		for i := range 60 {
+			time.Sleep(10 * time.Second)
+			for _, dir := range []struct {
+				name     string
+				from, to *forwardTest
+			}{{"a to b", a, b}, {"b to a", b, a}} {
+				packet := fmt.Sprintf("%s %d", dir.name, i)
+				dir.from.dev.put(t, []byte(packet))
+				synctest.Wait()
+				select {
+				case got := <-dir.to.dev.out:
+					if string(got) != packet {
+						t.Fatalf("device got %q, want %q", got, packet)
+					}
+				default:
+					t.Fatalf("%q was not delivered at %v", packet, time.Duration(i+1)*10*time.Second)
+				}
+			}
+			seen[a.state.currentSession()] = true
+		}
+
+		// Ten minutes is five times RekeyAfterTime.
+		if len(seen) < 4 {
+			t.Errorf("a used %d sessions in ten minutes, want a new one at least every RejectAfterTime", len(seen))
+		}
+	})
 }

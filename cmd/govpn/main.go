@@ -411,10 +411,55 @@ type sessionSet struct {
 // peerState must not be copied, because it holds a mutex and an atomic
 // pointer.
 type peerState struct {
-	mu            sync.Mutex
-	handshake     *noise.Handshake // nil means this peer does not handshake
-	sessions      atomic.Pointer[sessionSet]
-	retryInterval time.Duration // wait between initiations while there is no session
+	mu             sync.Mutex
+	handshake      *noise.Handshake // nil means this peer does not handshake
+	sessions       atomic.Pointer[sessionSet]
+	retryInterval  time.Duration // the shortest time between two initiations
+	lastInitiation time.Time     // when the last initiation was created; guarded by mu
+}
+
+// initiateIfDue creates a new initiation message, as the initiator, unless
+// the last one was created less than retryInterval ago. Then, and when there
+// is no handshake, it returns nil and no error, and there is nothing to send.
+// The retry loop and every packet sent after a rekey is due call it, so the
+// limit keeps them to one initiation per retryInterval between them. It
+// holds mu because the receive loop uses the same handshake.
+func (p *peerState) initiateIfDue() ([]byte, error) {
+	if p.handshake == nil {
+		return nil, nil
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if time.Since(p.lastInitiation) < p.retryInterval {
+		return nil, nil
+	}
+	msg, err := p.handshake.CreateInitiation()
+	if err != nil {
+		return nil, err
+	}
+	p.lastInitiation = time.Now()
+
+	return msg, nil
+}
+
+// sendInitiationIfDue sends the initiation initiateIfDue creates, if any, on
+// c. Errors are only logged: the next packet or retry tries again.
+func sendInitiationIfDue(p *peerState, c conn) {
+	msg, err := p.initiateIfDue()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error while creating handshake initiation: %v\n", err)
+		return
+	}
+
+	if msg == nil {
+		return
+	}
+
+	err = c.Send(msg)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error while sending handshake initiation: %v\n", err)
+	}
 }
 
 // currentSession returns the session to seal with, or nil if no handshake
@@ -507,14 +552,6 @@ func (p *peerState) answerInitiation(msg []byte) ([]byte, *session.Session, erro
 	return resp, s, nil
 }
 
-// startHandshake creates a new initiation message, as the initiator. It
-// holds mu because the receive loop uses the same handshake.
-func (p *peerState) startHandshake() ([]byte, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.handshake.CreateInitiation()
-}
-
 // finishHandshake consumes a response message as the initiator and returns
 // the new session. It returns an error if msg is not a valid response to the
 // initiation this side sent, or if this side sent none.
@@ -558,6 +595,19 @@ func tryOpen(s *session.Session, dst, msg []byte) ([]byte, bool) {
 	return packet, err == nil
 }
 
+// initiating reports whether this side sent an initiation and is waiting for
+// its response. It holds mu because the receive loop uses the same
+// handshake.
+func (p *peerState) initiating() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.handshake == nil || !p.handshake.Initiating() {
+		return false
+	}
+
+	return true
+}
+
 // forward moves packets in both directions until ctx is cancelled: it reads
 // packets from dev, seals them with the current session and sends them on c,
 // and it receives messages from c, opens them with one of the sessions and
@@ -580,10 +630,13 @@ func tryOpen(s *session.Session, dst, msg []byte) ([]byte, bool) {
 //
 // If pState has a handshake, forward sends an initiation when it starts, and
 // again every pState.retryInterval, plus some jitter, while there is no
-// session.
+// current session or while it waits for the response to its initiation. It
+// also sends one after a packet when the current session needs a rekey, and
+// when the current session can no longer seal, because it expired or its
+// counter is exhausted; that packet is dropped. All of these share one
+// limit: at most one initiation per pState.retryInterval.
 //
-// It returns nil when ctx is cancelled, and an error if the current session
-// can no longer seal, because its send counter is exhausted.
+// It returns nil when ctx is cancelled.
 func forward(ctx context.Context, dev device, c conn, pState *peerState) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -599,16 +652,8 @@ func forward(ctx context.Context, dev device, c conn, pState *peerState) error {
 		go func() {
 			defer wg.Done()
 			for {
-				if pState.currentSession() == nil {
-					msg, err := pState.startHandshake()
-					if err != nil {
-						fmt.Fprintf(os.Stderr, "Error while creating handshake initiation: %v\n", err)
-					} else {
-						err = c.Send(msg)
-						if err != nil {
-							fmt.Fprintf(os.Stderr, "Error while sending handshake initiation: %v\n", err)
-						}
-					}
+				if pState.currentSession() == nil || pState.initiating() {
+					sendInitiationIfDue(pState, c)
 				}
 
 				select {
@@ -752,13 +797,16 @@ func forward(ctx context.Context, dev device, c conn, pState *peerState) error {
 		}
 		msg, err := s.Seal(readBuf[:0], readBuf[session.HeaderSize:session.HeaderSize+nRead])
 		if err != nil {
-			cancel()
-			wg.Wait()
-			return fmt.Errorf("sealing packet: %w", err)
+			sendInitiationIfDue(pState, c)
+			continue
 		}
 		err = c.Send(msg)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error while sending UDP payload: %v\n", err)
+		}
+
+		if s.NeedsRekey() {
+			sendInitiationIfDue(pState, c)
 		}
 	}
 }
