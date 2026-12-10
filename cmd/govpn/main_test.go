@@ -502,7 +502,7 @@ func startForwardWith(t *testing.T, h *noise.Handshake) *forwardTest {
 	t.Helper()
 	s, peer := newSessionPair(t, 0)
 	state := &peerState{handshake: h, retryInterval: time.Hour}
-	state.sessions.Store(&sessionPair{current: s})
+	state.sessions.Store(&sessionSet{current: s})
 	return launchForward(t, state, peer)
 }
 
@@ -702,7 +702,7 @@ func TestForwardWithoutSessionDropsPackets(t *testing.T) {
 	ft.dev.put(t, []byte("dropped"))
 	ft.dev.put(t, []byte("dropped too"))
 	s, peer := newSessionPair(t, 1)
-	ft.state.sessions.Store(&sessionPair{current: s})
+	ft.state.sessions.Store(&sessionSet{current: s})
 	ft.dev.put(t, []byte("sent"))
 
 	got := openAll(t, peer, ft.conn.take(t))
@@ -730,7 +730,7 @@ func TestForwardWithoutSessionDropsMessages(t *testing.T) {
 
 	ft.conn.put(t, seal("dropped"))
 	ft.conn.put(t, seal("dropped too"))
-	ft.state.sessions.Store(&sessionPair{current: s})
+	ft.state.sessions.Store(&sessionSet{current: s})
 	ft.conn.put(t, seal("written"))
 
 	got := ft.dev.take(t)
@@ -755,7 +755,7 @@ func TestForwardUsesReplacedSession(t *testing.T) {
 	checkPacket(t, ft.dev.take(t), []byte("old"))
 
 	s, peer := newSessionPair(t, 1)
-	ft.state.sessions.Store(&sessionPair{current: s})
+	ft.state.sessions.Store(&sessionSet{current: s})
 
 	ft.dev.put(t, []byte("new"))
 	if got := openAll(t, peer, ft.conn.take(t)); got[0] != "new" {
@@ -1395,4 +1395,129 @@ func sealWith(t *testing.T, s *session.Session, packet string) []byte {
 		t.Fatalf("Seal: %v", err)
 	}
 	return msg
+}
+
+// answerAsPeer sends forward an initiation from peer, and returns the peer's
+// session once forward's response finishes the handshake. forward is the
+// responder, so its new session is only the next one until the peer sends
+// a data message with it.
+func answerAsPeer(t *testing.T, ft *forwardTest, peer *noise.Handshake) *session.Session {
+	t.Helper()
+	initiation, err := peer.CreateInitiation()
+	if err != nil {
+		t.Fatalf("CreateInitiation: %v", err)
+	}
+	ft.conn.put(t, initiation)
+	if err := peer.ConsumeResponse(ft.conn.take(t)); err != nil {
+		t.Fatalf("ConsumeResponse(forward's response): %v", err)
+	}
+	s, err := peer.NewSession()
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	return s
+}
+
+// checkSentWith puts packet on forward's device and fails the test unless
+// the message forward sends opens with s.
+func checkSentWith(t *testing.T, ft *forwardTest, s *session.Session, packet string) {
+	t.Helper()
+	ft.dev.put(t, []byte(packet))
+	msg := ft.conn.take(t)
+	got, err := s.Open(nil, msg)
+	if err != nil {
+		t.Fatalf("%q was not sealed with the expected session: %v", packet, err)
+	}
+	if string(got) != packet {
+		t.Errorf("packet = %q, want %q", got, packet)
+	}
+}
+
+// TestForwardResponderWaitsForConfirmation checks that forward, as the
+// responder, goes on sealing with its current session after it answers an
+// initiation, and switches to the new session once the initiator's
+// keepalive arrives. The old session then still opens messages, as the
+// previous one.
+func TestForwardResponderWaitsForConfirmation(t *testing.T) {
+	local, peer := newHandshakePair(t)
+	ft := startForwardWith(t, local)
+	old := ft.sealFromPeer(t, []byte("sealed before the rekey"))
+
+	s := answerAsPeer(t, ft, peer)
+	checkSentWith(t, ft, ft.peer, "before the keepalive")
+
+	// forward handles messages in order, so once "after the keepalive"
+	// reaches the device, the keepalive before it was handled.
+	ft.conn.put(t, sealWith(t, s, ""))
+	ft.conn.put(t, sealWith(t, s, "after the keepalive"))
+	checkPacket(t, ft.dev.take(t), []byte("after the keepalive"))
+
+	checkSentWith(t, ft, s, "after the confirmation")
+	ft.conn.put(t, old)
+	checkPacket(t, ft.dev.take(t), []byte("sealed before the rekey"))
+}
+
+// TestForwardResponderFirstHandshake checks that forward, as the responder
+// of its first handshake, sends no packets until the initiator confirms the
+// session, and then uses it both ways.
+func TestForwardResponderFirstHandshake(t *testing.T) {
+	// local loses crossed handshakes, so it answers the peer's initiation
+	// even though it sent its own when it started.
+	local, peer := newOrderedHandshakePair(t, false)
+	ft := launchForward(t, &peerState{handshake: local, retryInterval: time.Hour}, nil)
+	checkInitiation(t, ft.conn.take(t))
+
+	s := answerAsPeer(t, ft, peer)
+
+	// forward reads a packet only after it handled the one before, so once
+	// the second is taken, the first was handled with no current session.
+	ft.dev.put(t, []byte("dropped"))
+	ft.dev.put(t, []byte("dropped too"))
+	checkNothingSent(t, ft)
+
+	checkTunnel(t, ft, s)
+}
+
+// TestForwardReplacesUnconfirmedNext checks that when a second initiation is
+// answered before the first was confirmed, the first one's session is
+// dropped: its messages no longer open, and the second one's do.
+func TestForwardReplacesUnconfirmedNext(t *testing.T) {
+	local, peer := newHandshakePair(t)
+	ft := startForwardWith(t, local)
+
+	first := answerAsPeer(t, ft, peer)
+	second := answerAsPeer(t, ft, peer)
+
+	ft.conn.put(t, sealWith(t, first, "first"))
+	ft.conn.put(t, sealWith(t, second, "second"))
+	checkPacket(t, ft.dev.take(t), []byte("second"))
+	checkSentWith(t, ft, second, "after the confirmation")
+}
+
+// TestForwardInitiatorUsesNewSessionAtOnce checks that forward, as the
+// initiator, seals with the new session as soon as it consumed the response,
+// without waiting for a message from the responder.
+func TestForwardInitiatorUsesNewSessionAtOnce(t *testing.T) {
+	local, peer := newHandshakePair(t)
+	ft := startForwardWith(t, local)
+
+	s := rekeyAsInitiator(t, ft, peer)
+	checkSentWith(t, ft, s, "right after the response")
+}
+
+// TestForwardInitiatorDropsUnconfirmedNext checks that a handshake forward
+// finishes as the initiator drops a next session still waiting for
+// confirmation. Otherwise a late message with that older session would
+// promote it over the newer one.
+func TestForwardInitiatorDropsUnconfirmedNext(t *testing.T) {
+	local, peer := newHandshakePair(t)
+	ft := startForwardWith(t, local)
+
+	unconfirmed := answerAsPeer(t, ft, peer)
+	s := rekeyAsInitiator(t, ft, peer)
+
+	ft.conn.put(t, sealWith(t, unconfirmed, "unconfirmed"))
+	ft.conn.put(t, sealWith(t, s, "new"))
+	checkPacket(t, ft.dev.take(t), []byte("new"))
+	checkSentWith(t, ft, s, "still the new session")
 }

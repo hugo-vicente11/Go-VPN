@@ -390,13 +390,14 @@ type conn interface {
 	Close() error
 }
 
-// sessionPair holds the sessions forward can use. A sessionPair is never
-// changed once stored in peerState.sessions: rotateSession stores a new one,
-// so a goroutine that loaded it always sees a current and a previous that
-// belong together.
-type sessionPair struct {
-	previous *session.Session // the session before current, only to open messages still on the way; nil if none
+// sessionSet holds the sessions forward can use. A sessionSet is never
+// changed once stored in peerState.sessions: each change stores a new one,
+// so a goroutine that loaded it always sees sessions that belong together.
+// Any of the three can be nil.
+type sessionSet struct {
+	previous *session.Session // the session before current, only to open messages still on the way
 	current  *session.Session // the session to seal with, and the first to try when opening
+	next     *session.Session // the responder's new session, used only to open until the initiator confirms it
 }
 
 // peerState is what forward keeps about the peer: the handshake with it and
@@ -406,13 +407,13 @@ type sessionPair struct {
 // while handshake runs, never while sending, so a slow send cannot hold up
 // another goroutine that needs the handshake. sessions needs no lock: forward
 // loads it for every packet and message, and a finished handshake replaces it
-// with a new sessionPair. It is nil until the first handshake finishes. A
+// with a new sessionSet. It is nil until the first handshake finishes. A
 // peerState must not be copied, because it holds a mutex and an atomic
 // pointer.
 type peerState struct {
 	mu            sync.Mutex
 	handshake     *noise.Handshake // nil means this peer does not handshake
-	sessions      atomic.Pointer[sessionPair]
+	sessions      atomic.Pointer[sessionSet]
 	retryInterval time.Duration // wait between initiations while there is no session
 }
 
@@ -428,14 +429,16 @@ func (p *peerState) currentSession() *session.Session {
 }
 
 // rotateSession makes s the current session, and the current one the
-// previous. The session that was previous is dropped.
+// previous, when this side finished a handshake as the initiator. The
+// session that was previous is dropped, and so is next: a session still
+// waiting for confirmation is older than s.
 //
-// Only the receive goroutine in forward calls it. With a single writer, a
-// Load followed by a Store cannot lose a rotation; a second writer would
-// need CompareAndSwap.
+// Only the receive goroutine in forward changes the sessions, here, in
+// setNext and in promoteNext. With a single writer, a Load followed by a
+// Store cannot lose a change; a second writer would need CompareAndSwap.
 func (p *peerState) rotateSession(s *session.Session) {
 	cur := p.currentSession()
-	p.sessions.Store(&sessionPair{current: s, previous: cur})
+	p.sessions.Store(&sessionSet{current: s, previous: cur, next: nil})
 }
 
 // winsCrossedHandshake reports whether this peer keeps its own initiation
@@ -444,6 +447,29 @@ func (p *peerState) rotateSession(s *session.Session) {
 // one of them wins.
 func (p *peerState) winsCrossedHandshake() bool {
 	return bytes.Compare(p.handshake.LocalPublicKey().Bytes(), p.handshake.PeerPublicKey().Bytes()) > 0
+}
+
+// setNext keeps s, the session this side got as the responder, as the next
+// session, and leaves the current and the previous as they are. Sealing
+// goes on with the current session until promoteNext, because until the
+// initiator sends a data message with s, this side cannot tell that the
+// initiator has s too, or that the initiation came from the real peer. A
+// next session that was never confirmed is replaced.
+func (p *peerState) setNext(next *session.Session) {
+	set := p.sessions.Load()
+	if set != nil {
+		p.sessions.Store(&sessionSet{current: set.current, previous: set.previous, next: next})
+	} else {
+		p.sessions.Store(&sessionSet{next: next})
+	}
+}
+
+// promoteNext makes the next session the current one, and the current one
+// the previous, once a data message opened with the next session. Call it
+// only when there is a next session.
+func (p *peerState) promoteNext() {
+	set := p.sessions.Load()
+	p.sessions.Store(&sessionSet{previous: set.current, current: set.next, next: nil})
 }
 
 // answerInitiation consumes an initiation message as the responder and
@@ -519,23 +545,38 @@ func retryDelay(interval time.Duration) time.Duration {
 	return interval + rand.N(interval/3)
 }
 
+// tryOpen opens msg with s, appending the packet to dst, and reports whether
+// it opened. A nil s opens nothing, so callers can try each session of a
+// sessionSet without checking it first.
+func tryOpen(s *session.Session, dst, msg []byte) ([]byte, bool) {
+	if s == nil {
+		return nil, false
+	}
+
+	packet, err := s.Open(dst, msg)
+
+	return packet, err == nil
+}
+
 // forward moves packets in both directions until ctx is cancelled: it reads
 // packets from dev, seals them with the current session and sends them on c,
-// and it receives messages from c, opens them with the current or the
-// previous session and writes the packets to dev. It closes dev and c before
-// it returns.
+// and it receives messages from c, opens them with one of the sessions and
+// writes the packets to dev. It closes dev and c before it returns.
 //
 // The sessions are the ones pState.sessions holds when each packet or
 // message is handled, so a finished handshake can replace them at any time.
 // While there is no current session, because no handshake has finished,
 // packets and data messages are dropped.
 //
-// Received messages are routed by their type. Data messages are opened with
-// the current session, or else with the previous one, so messages sealed
-// just before a new handshake still arrive. An initiation is answered with a
-// response, and a response is answered with a keepalive; each one makes a
-// new current session, and the old current one becomes the previous. Handshake messages are dropped if pState has no handshake
-// or if they are invalid, and any other type is dropped.
+// Received messages are routed by their type. A response is answered with a
+// keepalive, and its session becomes the current one at once, because the
+// response proves the responder has it. An initiation is answered with a
+// response, and its session becomes the next one: it is promoted to current
+// when a data message opens with it, which the initiator's keepalive does.
+// Data messages are tried with the current, the next and then the previous
+// session, so messages sealed just before a new handshake still arrive.
+// Handshake messages are dropped if pState has no handshake or if they are
+// invalid, and any other type is dropped.
 //
 // If pState has a handshake, forward sends an initiation when it starts, and
 // again every pState.retryInterval, plus some jitter, while there is no
@@ -614,9 +655,9 @@ func forward(ctx context.Context, dev device, c conn, pState *peerState) error {
 					// data messages: anyone can send them.
 					continue
 				}
-				// Store the session before sending, so it is in place
-				// when the initiator's first data message arrives.
-				pState.rotateSession(s)
+				// Keep the session before sending, so it is in place
+				// when the initiator's keepalive arrives.
+				pState.setNext(s)
 				err = c.Send(resp)
 				if err != nil {
 					fmt.Fprintf(os.Stderr, "Error while sending handshake response: %v\n", err)
@@ -655,17 +696,24 @@ func forward(ctx context.Context, dev device, c conn, pState *peerState) error {
 					// the message with.
 					continue
 				}
-				packet, err := s.current.Open(recvBuf[session.HeaderSize:session.HeaderSize], recvBuf[:nRecv])
-				if err != nil {
-					if s.previous == nil {
-						continue
+
+				dst, msg := recvBuf[session.HeaderSize:session.HeaderSize], recvBuf[:nRecv]
+				packet, ok := tryOpen(s.current, dst, msg)
+				if !ok {
+					packet, ok = tryOpen(s.next, dst, msg)
+					if ok {
+						pState.promoteNext()
 					}
-					packet, err = s.previous.Open(recvBuf[session.HeaderSize:session.HeaderSize], recvBuf[:nRecv])
-					if err != nil {
-						// Drop invalid messages silently. Anyone can send datagrams to
-						// this port, so logging each one would let them flood the logs.
-						continue
-					}
+				}
+
+				if !ok {
+					packet, ok = tryOpen(s.previous, dst, msg)
+				}
+
+				if !ok {
+					// Drop invalid messages silently. Anyone can send datagrams to
+					// this port, so logging each one would let them flood the logs.
+					continue
 				}
 
 				if len(packet) == 0 {
