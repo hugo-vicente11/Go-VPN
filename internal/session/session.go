@@ -6,6 +6,7 @@ import (
 	"errors"
 	"math"
 	"sync/atomic"
+	"time"
 
 	"golang.org/x/crypto/chacha20poly1305"
 )
@@ -18,8 +19,9 @@ type Session struct {
 	recvAEAD     cipher.AEAD
 	sendCounter  atomic.Uint64
 	replayWindow replayWindow
-	localIndex   uint32 // this side's index, which Open expects
-	remoteIndex  uint32 // the peer's index, which Seal writes
+	localIndex   uint32    // this side's index, which Open expects
+	remoteIndex  uint32    // the peer's index, which Seal writes
+	createdAt    time.Time // when New created the session, for RejectAfterTime
 }
 
 // Key is a symmetric key for sealing and opening transport data messages.
@@ -37,6 +39,11 @@ const (
 	Overhead     = HeaderSize + chacha20poly1305.Overhead
 	counterLimit = math.MaxUint64 - (1 << 13)
 )
+
+// RejectAfterTime is how long a session can be used, Reject-After-Time in
+// the whitepaper. From then on, Seal and Open return ErrExpired, and a new
+// handshake must give a new session.
+const RejectAfterTime = 180 * time.Second
 
 // Errors returned by Open and Seal.
 var (
@@ -56,6 +63,9 @@ var (
 	// ErrWrongIndex means the message is for another receiver index, so it
 	// belongs to another session.
 	ErrWrongIndex = errors.New("session: message is for another receiver index")
+	// ErrExpired means the session is RejectAfterTime old or older, so it
+	// must not be used to send or receive again.
+	ErrExpired = errors.New("session: session is too old")
 )
 
 // New returns a Session that seals messages with send and opens them with
@@ -81,7 +91,10 @@ func New(send, recv Key, remoteIndex, localIndex uint32) (*Session, error) {
 		return nil, err
 	}
 
-	session := Session{sendAEAD: sendAEAD, recvAEAD: recvAEAD, localIndex: localIndex, remoteIndex: remoteIndex}
+	session := Session{
+		sendAEAD: sendAEAD, recvAEAD: recvAEAD, localIndex: localIndex, remoteIndex: remoteIndex,
+		createdAt: time.Now(),
+	}
 	return &session, nil
 }
 
@@ -97,8 +110,13 @@ func makeNonce(counter uint64) [chacha20poly1305.NonceSize]byte {
 // returning the updated slice. dst may be nil.
 //
 // Each call uses the next counter value as the nonce. Once Seal returns
-// ErrCounterExhausted, the caller must stop sending with this Session.
+// ErrCounterExhausted or ErrExpired, the caller must stop sending with this
+// Session.
 func (s *Session) Seal(dst, packet []byte) ([]byte, error) {
+	if time.Since(s.createdAt) >= RejectAfterTime {
+		return nil, ErrExpired
+	}
+
 	count := s.sendCounter.Add(1) - 1
 	if count >= counterLimit {
 		return nil, ErrCounterExhausted
@@ -115,10 +133,11 @@ func (s *Session) Seal(dst, packet []byte) ([]byte, error) {
 // packet to dst, and returns the updated slice. dst may be nil.
 //
 // It returns ErrShort, ErrType, ErrWrongIndex, or ErrAuth if msg is invalid,
-// and ErrReplay if msg was already opened or is too old to tell. The index is
-// checked before decrypting, so a message for another session costs no
-// decryption. Callers should drop
-// invalid messages without replying.
+// ErrReplay if msg was already opened or is too old to tell, and ErrExpired
+// if the session is RejectAfterTime old. The index and the age are checked
+// before decrypting, so a message for another session or an expired one
+// costs no decryption. Callers should drop invalid messages without
+// replying.
 func (s *Session) Open(dst, msg []byte) ([]byte, error) {
 	if len(msg) < Overhead {
 		return nil, ErrShort
@@ -130,6 +149,10 @@ func (s *Session) Open(dst, msg []byte) ([]byte, error) {
 
 	if binary.LittleEndian.Uint32(msg[receiverOffset:counterOffset]) != s.localIndex {
 		return nil, ErrWrongIndex
+	}
+
+	if time.Since(s.createdAt) >= RejectAfterTime {
+		return nil, ErrExpired
 	}
 
 	counter := binary.LittleEndian.Uint64(msg[counterOffset:HeaderSize])

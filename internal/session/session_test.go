@@ -7,6 +7,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"golang.org/x/crypto/chacha20poly1305"
 )
@@ -183,6 +185,68 @@ func TestSealCounterExhausted(t *testing.T) {
 	if _, err := s.Seal(nil, []byte("hello")); !errors.Is(err, ErrCounterExhausted) {
 		t.Errorf("Seal at counter limit: error = %v, want %v", err, ErrCounterExhausted)
 	}
+}
+
+// The expiry tests run inside synctest.Test, where time is fake: time.Sleep
+// returns at once and moves the clock by exactly the time asked. The Sessions
+// must be created inside the bubble, so New reads the fake clock too.
+
+// TestSealExpires checks that Seal works until the session is
+// RejectAfterTime old, and returns ErrExpired from then on.
+func TestSealExpires(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newTestSession(t, testKey)
+
+		time.Sleep(RejectAfterTime - time.Nanosecond)
+		if _, err := s.Seal(nil, []byte("just in time")); err != nil {
+			t.Fatalf("Seal 1ns before RejectAfterTime: %v", err)
+		}
+
+		time.Sleep(time.Nanosecond)
+		if _, err := s.Seal(nil, []byte("too late")); !errors.Is(err, ErrExpired) {
+			t.Errorf("Seal at RejectAfterTime: error = %v, want %v", err, ErrExpired)
+		}
+	})
+}
+
+// TestOpenExpires checks that Open works until the session is
+// RejectAfterTime old, and returns ErrExpired from then on. Both messages are
+// sealed at the start and neither was opened before, so age is the only
+// reason the second one can fail.
+func TestOpenExpires(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		alice := newSession(t, testKey, otherKey, bobIndex, aliceIndex)
+		bob := newSession(t, otherKey, testKey, aliceIndex, bobIndex)
+		first := seal(t, bob, []byte("first"))
+		second := seal(t, bob, []byte("second"))
+
+		time.Sleep(RejectAfterTime - time.Nanosecond)
+		if _, err := alice.Open(nil, first); err != nil {
+			t.Fatalf("Open 1ns before RejectAfterTime: %v", err)
+		}
+
+		time.Sleep(time.Nanosecond)
+		if _, err := alice.Open(nil, second); !errors.Is(err, ErrExpired) {
+			t.Errorf("Open at RejectAfterTime: error = %v, want %v", err, ErrExpired)
+		}
+	})
+}
+
+// TestOpenChecksExpiryBeforeDecrypting checks that an expired session
+// rejects a message with ErrExpired even when the message would also fail to
+// decrypt. That shows the age is checked first, so an expired session spends
+// no decryption on the message.
+func TestOpenChecksExpiryBeforeDecrypting(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newTestSession(t, testKey)
+		tampered := seal(t, s, []byte("hello"))
+		tampered[len(tampered)-1] ^= 1
+
+		time.Sleep(RejectAfterTime)
+		if _, err := s.Open(nil, tampered); !errors.Is(err, ErrExpired) {
+			t.Errorf("Open(tampered message) on an expired session: error = %v, want %v", err, ErrExpired)
+		}
+	})
 }
 
 func TestOpenRejectsShortMessage(t *testing.T) {
