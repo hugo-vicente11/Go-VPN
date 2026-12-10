@@ -434,9 +434,11 @@ func (h *Handshake) ConsumeResponse(b []byte) error {
 // whose counter would start again at 0 and reuse nonces.
 func (h *Handshake) NewSession() (*session.Session, error) {
 	var sendKey, recvKey session.Key
+	var isInitiator bool
 	switch h.stage {
 	case responseConsumedStage:
 		sendKey, recvKey = h.state.deriveTransportKeys()
+		isInitiator = true
 	case responseCreatedStage:
 		recvKey, sendKey = h.state.deriveTransportKeys()
 	default:
@@ -448,5 +450,5 @@ func (h *Handshake) NewSession() (*session.Session, error) {
 	h.remoteEphemeral = nil
 	h.stage = nothingStage
 
-	return session.New(sendKey, recvKey, h.remoteIndex, h.localIndex)
+	return session.New(sendKey, recvKey, h.remoteIndex, h.localIndex, isInitiator)
 }

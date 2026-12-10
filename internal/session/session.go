@@ -22,6 +22,7 @@ type Session struct {
 	localIndex   uint32    // this side's index, which Open expects
 	remoteIndex  uint32    // the peer's index, which Seal writes
 	createdAt    time.Time // when New created the session, for RejectAfterTime
+	isInitiator  bool      // whether this side sent the initiation, for RekeyAfterTime
 }
 
 // Key is a symmetric key for sealing and opening transport data messages.
@@ -40,10 +41,21 @@ const (
 	counterLimit = math.MaxUint64 - (1 << 13)
 )
 
-// RejectAfterTime is how long a session can be used, Reject-After-Time in
-// the whitepaper. From then on, Seal and Open return ErrExpired, and a new
-// handshake must give a new session.
-const RejectAfterTime = 180 * time.Second
+const (
+	// RejectAfterTime is how long a session can be used, Reject-After-Time in
+	// the whitepaper. From then on, Seal and Open return ErrExpired, and a new
+	// handshake must give a new session.
+	RejectAfterTime = 180 * time.Second
+	// RekeyAfterMessages is how many messages a session can seal before
+	// NeedsRekey asks for a new handshake, Rekey-After-Messages in the
+	// whitepaper. It is far below the counter limit, so the new session is
+	// ready long before Seal returns ErrCounterExhausted.
+	RekeyAfterMessages = 1 << 60
+	// RekeyAfterTime is the age at which NeedsRekey asks the initiator for a
+	// new handshake, Rekey-After-Time in the whitepaper. It leaves time for
+	// the handshake to finish before RejectAfterTime.
+	RekeyAfterTime = 120 * time.Second
+)
 
 // Errors returned by Open and Seal.
 var (
@@ -78,9 +90,12 @@ var (
 // as the key it goes with, and the peer's Session takes the same two indices
 // the other way around.
 //
+// isInitiator tells whether this side sent the initiation of the handshake
+// that gave the keys. NeedsRekey uses it.
+//
 // Nonces are unique only within one Session: a new Session with the same
 // send key starts its counter at 0 again and reuses nonces.
-func New(send, recv Key, remoteIndex, localIndex uint32) (*Session, error) {
+func New(send, recv Key, remoteIndex, localIndex uint32, isInitiator bool) (*Session, error) {
 	sendAEAD, err := chacha20poly1305.New(send[:])
 	if err != nil {
 		return nil, err
@@ -93,7 +108,7 @@ func New(send, recv Key, remoteIndex, localIndex uint32) (*Session, error) {
 
 	session := Session{
 		sendAEAD: sendAEAD, recvAEAD: recvAEAD, localIndex: localIndex, remoteIndex: remoteIndex,
-		createdAt: time.Now(),
+		createdAt: time.Now(), isInitiator: isInitiator,
 	}
 	return &session, nil
 }
@@ -168,4 +183,16 @@ func (s *Session) Open(dst, msg []byte) ([]byte, error) {
 	}
 
 	return res, nil
+}
+
+// NeedsRekey reports whether it is time for a new handshake: the session has
+// sealed RekeyAfterMessages messages, or this side was the initiator and the
+// session is RekeyAfterTime old. Only the initiator rekeys by time, so the
+// two peers do not both start a handshake at the same moment.
+func (s *Session) NeedsRekey() bool {
+	if s.isInitiator && time.Since(s.createdAt) >= RekeyAfterTime {
+		return true
+	}
+
+	return s.sendCounter.Load() >= RekeyAfterMessages
 }

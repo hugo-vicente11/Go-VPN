@@ -468,18 +468,18 @@ type forwardTest struct {
 	result    chan error
 }
 
-// newSessionPair returns two Sessions that work as the two ends of a tunnel.
-// Each seed gives different keys, so pairs from different seeds cannot open
-// each other's messages.
+// newSessionPair returns two Sessions that work as the two ends of a tunnel,
+// with local as the initiator. Each seed gives different keys, so pairs from
+// different seeds cannot open each other's messages.
 func newSessionPair(t *testing.T, seed byte) (local, peer *session.Session) {
 	t.Helper()
 	a, b := session.Key{seed, 1}, session.Key{seed, 2}
 	const localIndex, peerIndex = 1, 2
-	local, err := session.New(a, b, peerIndex, localIndex)
+	local, err := session.New(a, b, peerIndex, localIndex, true)
 	if err != nil {
 		t.Fatalf("session.New: %v", err)
 	}
-	peer, err = session.New(b, a, localIndex, peerIndex)
+	peer, err = session.New(b, a, localIndex, peerIndex, false)
 	if err != nil {
 		t.Fatalf("session.New: %v", err)
 	}

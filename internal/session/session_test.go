@@ -34,11 +34,18 @@ func newTestSession(t testing.TB, key Key) *Session {
 }
 
 // newSession returns a Session that seals with send and remoteIndex, and
-// opens with recv and localIndex. It fails the test if the Session cannot be
-// created.
+// opens with recv and localIndex, as the responder. It fails the test if the
+// Session cannot be created.
 func newSession(t testing.TB, send, recv Key, remoteIndex, localIndex uint32) *Session {
 	t.Helper()
-	s, err := New(send, recv, remoteIndex, localIndex)
+	return newSessionAs(t, send, recv, remoteIndex, localIndex, false)
+}
+
+// newSessionAs is newSession with the role given: the initiator if
+// isInitiator, the responder otherwise.
+func newSessionAs(t testing.TB, send, recv Key, remoteIndex, localIndex uint32, isInitiator bool) *Session {
+	t.Helper()
+	s, err := New(send, recv, remoteIndex, localIndex, isInitiator)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -247,6 +254,63 @@ func TestOpenChecksExpiryBeforeDecrypting(t *testing.T) {
 			t.Errorf("Open(tampered message) on an expired session: error = %v, want %v", err, ErrExpired)
 		}
 	})
+}
+
+// TestNeedsRekeyAfterTime checks that only the initiator asks for a new
+// handshake by time, from the moment the session is RekeyAfterTime old. The
+// responder does not ask even just before RejectAfterTime: it waits for the
+// initiator's handshake.
+func TestNeedsRekeyAfterTime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		initiator := newSessionAs(t, testKey, testKey, testIndex, testIndex, true)
+		responder := newSessionAs(t, testKey, testKey, testIndex, testIndex, false)
+
+		time.Sleep(RekeyAfterTime - time.Nanosecond)
+		if initiator.NeedsRekey() {
+			t.Error("initiator: NeedsRekey 1ns before RekeyAfterTime = true, want false")
+		}
+
+		time.Sleep(time.Nanosecond)
+		if !initiator.NeedsRekey() {
+			t.Error("initiator: NeedsRekey at RekeyAfterTime = false, want true")
+		}
+		if responder.NeedsRekey() {
+			t.Error("responder: NeedsRekey at RekeyAfterTime = true, want false")
+		}
+
+		time.Sleep(RejectAfterTime - RekeyAfterTime - time.Nanosecond)
+		if responder.NeedsRekey() {
+			t.Error("responder: NeedsRekey 1ns before RejectAfterTime = true, want false")
+		}
+	})
+}
+
+// TestNeedsRekeyAfterMessages checks that both roles ask for a new handshake
+// once the session has sealed RekeyAfterMessages messages. Sealing that many
+// would take years, so the test moves the counter to one message before the
+// limit and seals the last one.
+func TestNeedsRekeyAfterMessages(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		isInitiator bool
+	}{
+		{"initiator", true},
+		{"responder", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newSessionAs(t, testKey, testKey, testIndex, testIndex, tc.isInitiator)
+
+			s.sendCounter.Store(RekeyAfterMessages - 1)
+			if s.NeedsRekey() {
+				t.Error("NeedsRekey after RekeyAfterMessages-1 messages = true, want false")
+			}
+
+			seal(t, s, []byte("hello"))
+			if !s.NeedsRekey() {
+				t.Error("NeedsRekey after RekeyAfterMessages messages = false, want true")
+			}
+		})
+	}
 }
 
 func TestOpenRejectsShortMessage(t *testing.T) {

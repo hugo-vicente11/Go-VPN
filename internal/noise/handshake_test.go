@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/hugo-vicente11/go-vpn/internal/identity"
@@ -991,6 +992,27 @@ func TestNewSession(t *testing.T) {
 	if want := tai64n(testTime); bob.lastTimestamp != want {
 		t.Errorf("lastTimestamp = %x, want %x, so old initiations could be replayed", bob.lastTimestamp, want)
 	}
+}
+
+// TestNewSessionRole checks that NewSession gives each session the role its
+// side played: at RekeyAfterTime, only the initiator's session asks for a new
+// handshake. NewSession clears the stage that tells the role, so this would
+// catch reading it too late. It runs in a synctest bubble, so the sessions
+// read the fake clock and the test does not wait two minutes.
+func TestNewSessionRole(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		alice, bob := finishedHandshake(t)
+		aliceSession := newTestSession(t, alice)
+		bobSession := newTestSession(t, bob)
+
+		time.Sleep(session.RekeyAfterTime)
+		if !aliceSession.NeedsRekey() {
+			t.Error("initiator's session: NeedsRekey at RekeyAfterTime = false, want true")
+		}
+		if bobSession.NeedsRekey() {
+			t.Error("responder's session: NeedsRekey at RekeyAfterTime = true, want false")
+		}
+	})
 }
 
 // TestNewSessionTwice checks that a second call fails instead of returning
