@@ -43,7 +43,7 @@ var errCrossedHandshake = errors.New("both peers started a handshake; ignoring t
 
 // handshakeRetryInterval is how long to wait for a handshake response before
 // sending a new initiation. It is REKEY_TIMEOUT in the whitepaper.
-const handshakeRetryInterval = 5 * time.Second
+const handshakeRetryInterval = session.RekeyTimeout
 
 func main() {
 	if len(os.Args) > 1 {
@@ -390,20 +390,100 @@ type conn interface {
 	Close() error
 }
 
+// sessionSet holds the sessions forward can use. A sessionSet is never
+// changed once stored in peerState.sessions: each change stores a new one,
+// so a goroutine that loaded it always sees sessions that belong together.
+// Any of the three can be nil.
+type sessionSet struct {
+	previous *session.Session // the session before current, only to open messages still on the way
+	current  *session.Session // the session to seal with, and the first to try when opening
+	next     *session.Session // the responder's new session, used only to open until the initiator confirms it
+}
+
 // peerState is what forward keeps about the peer: the handshake with it and
-// the session that handshake gave.
+// the sessions the handshakes gave.
 //
 // mu guards handshake, which is not safe for concurrent use. It is held only
 // while handshake runs, never while sending, so a slow send cannot hold up
-// another goroutine that needs the handshake. sessionPointer needs no lock:
-// forward loads it for every packet and message, and a finished handshake
-// replaces it. A peerState must not be copied, because it holds a mutex and
-// an atomic pointer.
+// another goroutine that needs the handshake. sessions needs no lock: forward
+// loads it for every packet and message, and a finished handshake replaces it
+// with a new sessionSet. It is nil until the first handshake finishes. A
+// peerState must not be copied, because it holds a mutex and an atomic
+// pointer.
 type peerState struct {
 	mu             sync.Mutex
 	handshake      *noise.Handshake // nil means this peer does not handshake
-	sessionPointer atomic.Pointer[session.Session]
-	retryInterval  time.Duration // wait between initiations while there is no session
+	sessions       atomic.Pointer[sessionSet]
+	retryInterval  time.Duration // the shortest time between two initiations
+	lastInitiation time.Time     // when the last initiation was created; guarded by mu
+}
+
+// initiateIfDue creates a new initiation message, as the initiator, unless
+// the last one was created less than retryInterval ago. Then, and when there
+// is no handshake, it returns nil and no error, and there is nothing to send.
+// The retry loop and every packet sent after a rekey is due call it, so the
+// limit keeps them to one initiation per retryInterval between them. It
+// holds mu because the receive loop uses the same handshake.
+func (p *peerState) initiateIfDue() ([]byte, error) {
+	if p.handshake == nil {
+		return nil, nil
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if time.Since(p.lastInitiation) < p.retryInterval {
+		return nil, nil
+	}
+	msg, err := p.handshake.CreateInitiation()
+	if err != nil {
+		return nil, err
+	}
+	p.lastInitiation = time.Now()
+
+	return msg, nil
+}
+
+// sendInitiationIfDue sends the initiation initiateIfDue creates, if any, on
+// c. Errors are only logged: the next packet or retry tries again.
+func sendInitiationIfDue(p *peerState, c conn) {
+	msg, err := p.initiateIfDue()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error while creating handshake initiation: %v\n", err)
+		return
+	}
+
+	if msg == nil {
+		return
+	}
+
+	err = c.Send(msg)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error while sending handshake initiation: %v\n", err)
+	}
+}
+
+// currentSession returns the session to seal with, or nil if no handshake
+// has finished yet.
+func (p *peerState) currentSession() *session.Session {
+	s := p.sessions.Load()
+	if s == nil {
+		return nil
+	}
+
+	return s.current
+}
+
+// rotateSession makes s the current session, and the current one the
+// previous, when this side finished a handshake as the initiator. The
+// session that was previous is dropped, and so is next: a session still
+// waiting for confirmation is older than s.
+//
+// Only the receive goroutine in forward changes the sessions, here, in
+// setNext and in promoteNext. With a single writer, a Load followed by a
+// Store cannot lose a change; a second writer would need CompareAndSwap.
+func (p *peerState) rotateSession(s *session.Session) {
+	cur := p.currentSession()
+	p.sessions.Store(&sessionSet{current: s, previous: cur, next: nil})
 }
 
 // winsCrossedHandshake reports whether this peer keeps its own initiation
@@ -412,6 +492,29 @@ type peerState struct {
 // one of them wins.
 func (p *peerState) winsCrossedHandshake() bool {
 	return bytes.Compare(p.handshake.LocalPublicKey().Bytes(), p.handshake.PeerPublicKey().Bytes()) > 0
+}
+
+// setNext keeps s, the session this side got as the responder, as the next
+// session, and leaves the current and the previous as they are. Sealing
+// goes on with the current session until promoteNext, because until the
+// initiator sends a data message with s, this side cannot tell that the
+// initiator has s too, or that the initiation came from the real peer. A
+// next session that was never confirmed is replaced.
+func (p *peerState) setNext(next *session.Session) {
+	set := p.sessions.Load()
+	if set != nil {
+		p.sessions.Store(&sessionSet{current: set.current, previous: set.previous, next: next})
+	} else {
+		p.sessions.Store(&sessionSet{next: next})
+	}
+}
+
+// promoteNext makes the next session the current one, and the current one
+// the previous, once a data message opened with the next session. Call it
+// only when there is a next session.
+func (p *peerState) promoteNext() {
+	set := p.sessions.Load()
+	p.sessions.Store(&sessionSet{previous: set.current, current: set.next, next: nil})
 }
 
 // answerInitiation consumes an initiation message as the responder and
@@ -449,14 +552,6 @@ func (p *peerState) answerInitiation(msg []byte) ([]byte, *session.Session, erro
 	return resp, s, nil
 }
 
-// startHandshake creates a new initiation message, as the initiator. It
-// holds mu because the receive loop uses the same handshake.
-func (p *peerState) startHandshake() ([]byte, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.handshake.CreateInitiation()
-}
-
 // finishHandshake consumes a response message as the initiator and returns
 // the new session. It returns an error if msg is not a valid response to the
 // initiation this side sent, or if this side sent none.
@@ -487,28 +582,63 @@ func retryDelay(interval time.Duration) time.Duration {
 	return interval + rand.N(interval/3)
 }
 
+// tryOpen opens msg with s, appending the packet to dst, and reports whether
+// it opened. A nil s opens nothing, so callers can try each session of a
+// sessionSet without checking it first.
+func tryOpen(s *session.Session, dst, msg []byte) ([]byte, bool) {
+	if s == nil {
+		return nil, false
+	}
+
+	packet, err := s.Open(dst, msg)
+
+	return packet, err == nil
+}
+
+// initiating reports whether this side sent an initiation and is waiting for
+// its response. It holds mu because the receive loop uses the same
+// handshake.
+func (p *peerState) initiating() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.handshake == nil || !p.handshake.Initiating() {
+		return false
+	}
+
+	return true
+}
+
 // forward moves packets in both directions until ctx is cancelled: it reads
 // packets from dev, seals them with the current session and sends them on c,
-// and it receives messages from c, opens them with the current session and
+// and it receives messages from c, opens them with one of the sessions and
 // writes the packets to dev. It closes dev and c before it returns.
 //
-// The current session is the one pState.sessionPointer holds when each
-// packet or message is handled, so another goroutine can replace it at any
-// time. While it is nil, because no handshake has finished, packets and data
-// messages are dropped.
+// The sessions are the ones pState.sessions holds when each packet or
+// message is handled, so a finished handshake can replace them at any time.
+// While there is no current session, because no handshake has finished,
+// packets and data messages are dropped.
 //
-// Received messages are routed by their type. Data messages go to the
-// current session. An initiation is answered with a response, and a response
-// is answered with a keepalive; each one makes a new session that replaces
-// the current one. Handshake messages are dropped if pState has no handshake
-// or if they are invalid, and any other type is dropped.
+// Received messages are routed by their type. A response is answered with a
+// keepalive, and its session becomes the current one at once, because the
+// response proves the responder has it. An initiation is answered with a
+// response, and its session becomes the next one: it is promoted to current
+// when a data message opens with it, which the initiator's keepalive does.
+// Data messages are tried with the current, the next and then the previous
+// session, so messages sealed just before a new handshake still arrive.
+// Handshake messages are dropped if pState has no handshake or if they are
+// invalid, and any other type is dropped.
 //
 // If pState has a handshake, forward sends an initiation when it starts, and
 // again every pState.retryInterval, plus some jitter, while there is no
-// session.
+// current session or while it waits for the response to its initiation. It
+// also sends one after a packet when the current session needs a rekey, and
+// when the current session can no longer seal, because it expired or its
+// counter is exhausted; that packet is dropped. And it sends one when a data
+// message opens with the current session and that session needs a rekey on
+// receive, so a side that only receives still renews it in time. All of
+// these share one limit: at most one initiation per pState.retryInterval.
 //
-// It returns nil when ctx is cancelled, and an error if the current session
-// can no longer seal, because its send counter is exhausted.
+// It returns nil when ctx is cancelled.
 func forward(ctx context.Context, dev device, c conn, pState *peerState) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -524,16 +654,8 @@ func forward(ctx context.Context, dev device, c conn, pState *peerState) error {
 		go func() {
 			defer wg.Done()
 			for {
-				if pState.sessionPointer.Load() == nil {
-					msg, err := pState.startHandshake()
-					if err != nil {
-						fmt.Fprintf(os.Stderr, "Error while creating handshake initiation: %v\n", err)
-					} else {
-						err = c.Send(msg)
-						if err != nil {
-							fmt.Fprintf(os.Stderr, "Error while sending handshake initiation: %v\n", err)
-						}
-					}
+				if pState.currentSession() == nil || pState.initiating() {
+					sendInitiationIfDue(pState, c)
 				}
 
 				select {
@@ -580,9 +702,9 @@ func forward(ctx context.Context, dev device, c conn, pState *peerState) error {
 					// data messages: anyone can send them.
 					continue
 				}
-				// Store the session before sending, so it is in place
-				// when the initiator's first data message arrives.
-				pState.sessionPointer.Store(s)
+				// Keep the session before sending, so it is in place
+				// when the initiator's keepalive arrives.
+				pState.setNext(s)
 				err = c.Send(resp)
 				if err != nil {
 					fmt.Fprintf(os.Stderr, "Error while sending handshake response: %v\n", err)
@@ -601,7 +723,7 @@ func forward(ctx context.Context, dev device, c conn, pState *peerState) error {
 					continue
 				}
 
-				pState.sessionPointer.Store(s)
+				pState.rotateSession(s)
 				// The keepalive is the first data message with the new
 				// session. It shows the responder that this side has the
 				// session too, even when there is no packet to send.
@@ -615,14 +737,29 @@ func forward(ctx context.Context, dev device, c conn, pState *peerState) error {
 					fmt.Fprintf(os.Stderr, "Error while sending handshake keepalive: %v\n", err)
 				}
 			case session.DataMessageType:
-				s := pState.sessionPointer.Load()
+				s := pState.sessions.Load()
 				if s == nil {
 					// No handshake has finished, so there is no key to open
 					// the message with.
 					continue
 				}
-				packet, err := s.Open(recvBuf[session.HeaderSize:session.HeaderSize], recvBuf[:nRecv])
-				if err != nil {
+
+				dst, msg := recvBuf[session.HeaderSize:session.HeaderSize], recvBuf[:nRecv]
+				packet, ok := tryOpen(s.current, dst, msg)
+				if !ok {
+					packet, ok = tryOpen(s.next, dst, msg)
+					if ok {
+						pState.promoteNext()
+					}
+				} else if s.current.NeedsRekeyOnReceive() {
+					sendInitiationIfDue(pState, c)
+				}
+
+				if !ok {
+					packet, ok = tryOpen(s.previous, dst, msg)
+				}
+
+				if !ok {
 					// Drop invalid messages silently. Anyone can send datagrams to
 					// this port, so logging each one would let them flood the logs.
 					continue
@@ -656,7 +793,7 @@ func forward(ctx context.Context, dev device, c conn, pState *peerState) error {
 			fmt.Fprintf(os.Stderr, "Error while reading from %s: %v\n", dev.Name(), err)
 			continue
 		}
-		s := pState.sessionPointer.Load()
+		s := pState.currentSession()
 		if s == nil {
 			// No handshake has finished, so there is no key to seal the
 			// packet with. Drop it, as a network with no route would.
@@ -664,13 +801,16 @@ func forward(ctx context.Context, dev device, c conn, pState *peerState) error {
 		}
 		msg, err := s.Seal(readBuf[:0], readBuf[session.HeaderSize:session.HeaderSize+nRead])
 		if err != nil {
-			cancel()
-			wg.Wait()
-			return fmt.Errorf("sealing packet: %w", err)
+			sendInitiationIfDue(pState, c)
+			continue
 		}
 		err = c.Send(msg)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error while sending UDP payload: %v\n", err)
+		}
+
+		if s.NeedsRekey() {
+			sendInitiationIfDue(pState, c)
 		}
 	}
 }

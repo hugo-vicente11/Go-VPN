@@ -256,11 +256,11 @@ func TestDeriveTransportKeysMakeSessions(t *testing.T) {
 	rRecv, rSend := responder.deriveTransportKeys()
 
 	const initiatorIndex, responderIndex = 1, 2
-	iSession, err := session.New(iSend, iRecv, responderIndex, initiatorIndex)
+	iSession, err := session.New(iSend, iRecv, responderIndex, initiatorIndex, true)
 	if err != nil {
 		t.Fatalf("session.New for the initiator: %v", err)
 	}
-	rSession, err := session.New(rSend, rRecv, initiatorIndex, responderIndex)
+	rSession, err := session.New(rSend, rRecv, initiatorIndex, responderIndex, false)
 	if err != nil {
 		t.Fatalf("session.New for the responder: %v", err)
 	}

@@ -4,7 +4,7 @@
 
 A point-to-point VPN written in Go. It tunnels IP packets between two hosts over UDP using a Linux TUN device.
 
-Built as a learning project. Each peer has its own key pair, and the peers run the WireGuard handshake to agree on new keys every time they start. The scheme still has known gaps (see [Security](#security)). **Do not use it to protect real data.**
+Built as a learning project. Each peer has its own key pair, and the peers run the WireGuard handshake to agree on new keys when they start, and again every two minutes while packets flow. The scheme still has known gaps (see [Security](#security)). **Do not use it to protect real data.**
 
 ## How it works
 
@@ -14,6 +14,7 @@ app -> tun0 -> govpn -> UDP -> govpn -> tun0 -> app
 
 - On startup, each peer sends a handshake initiation to the other, and sends a new one every 5 seconds, plus a small random delay, until a handshake finishes. The other peer answers with a handshake response. Both sides then hold the same two new keys, one for each direction.
 - If both peers start a handshake at the same moment, the one with the greater public key keeps its own and the other answers it, so both end with the same keys.
+- While packets flow, the peers replace the keys every two minutes with a new handshake, without stopping the tunnel (see [Rekeying](#rekeying)).
 - Reads IP packets from a TUN device, encrypts each one, and sends it as a UDP datagram to the peer. Until a handshake has finished, packets are dropped.
 - Receives datagrams from the peer, decrypts them, and writes the packets back to the TUN device.
 - Datagrams from any address other than the configured peer are dropped. So are datagrams that fail to decrypt and invalid handshake messages, without a reply or a log line.
@@ -37,6 +38,25 @@ Each packet is encrypted with ChaCha20-Poly1305 in a transport data message:
 | Counter, little-endian, used to build the nonce | 8 |
 | Encrypted packet | variable |
 | Poly1305 authentication tag | 16 |
+
+### Rekeying
+
+A session, the two keys one handshake gives, is used for at most three minutes. Before then, the peers run a new handshake and switch to its keys, as WireGuard does:
+
+| Session age | What happens |
+|---|---|
+| 120 seconds | The peer that sent the initiation of this session, the initiator, starts a new handshake the next time it sends a packet. |
+| 165 seconds | If the initiator has only been receiving, it starts a new handshake the next time it receives a packet. |
+| 180 seconds | The session expires: it no longer encrypts or decrypts anything. A packet sent with it is dropped and starts a new handshake. |
+
+Either peer also starts a new handshake after sending 2^60 packets with one session. Only the initiator rekeys by time, so the two peers do not start a handshake at the same moment. A peer sends at most one initiation every 5 seconds, and sends a new one about every 5 seconds until the response arrives.
+
+No packet is lost while the keys change:
+
+- The responder keeps sending with the old keys until a message with the new keys arrives from the initiator. The initiator sends one, an empty keepalive, right after it receives the response, so the switch takes one round trip.
+- Each peer keeps the previous session to receive with, so packets sent with the old keys just before the switch are still accepted, until that session expires.
+
+An idle tunnel sends nothing, so it is not rekeyed. The first packet after three idle minutes is dropped and starts a new handshake, and the tunnel works again one round trip later.
 
 ## Requirements
 
@@ -231,7 +251,7 @@ To see the handshake and check that the traffic is encrypted, start a capture on
 sudo ip netns exec A tcpdump -ni vethA -X udp port 9000
 ```
 
-The first payloads start with `0100 0000` (a handshake initiation) and `0200 0000` (the response). After that, each payload starts with `0400 0000` (transport data), then the 4-byte receiver index the peer chose, then the 8-byte counter, which starts at 0 and goes up by one with each packet. Everything after that looks random. Without encryption, you would see the inner IPv4 header (starting with `45`) and the `10.0.0.x` addresses instead. Restart one `govpn` and the capture shows a new handshake, a new receiver index and a counter back at 0, with new keys.
+The first payloads start with `0100 0000` (a handshake initiation) and `0200 0000` (the response). After that, each payload starts with `0400 0000` (transport data), then the 4-byte receiver index the peer chose, then the 8-byte counter, which starts at 0 and goes up by one with each packet. Everything after that looks random. Without encryption, you would see the inner IPv4 header (starting with `45`) and the `10.0.0.x` addresses instead. Restart one `govpn` and the capture shows a new handshake, a new receiver index and a counter back at 0, with new keys. Leave a `ping` running and the same happens every two minutes, without a lost reply (see [Rekeying](#rekeying)).
 
 If a peer was given the wrong public key for the other, or the peers have different preshared keys, the ping gets no replies, and neither `govpn` prints anything: each one drops the other's handshake messages.
 
@@ -275,7 +295,7 @@ CI runs each target for 30 seconds. When a target fails, the input is saved in `
 | `cmd/udptest` | Standalone tool to test the UDP transport |
 | `internal/identity` | X25519 key pairs: generation, parsing, and Diffie-Hellman; and preshared key parsing |
 | `internal/noise` | The WireGuard handshake: creates and checks the initiation and response messages, and derives the two transport keys |
-| `internal/session` | Encryption and decryption of tunnel messages, with replay protection |
+| `internal/session` | Encryption and decryption of tunnel messages, with replay protection and session lifetimes |
 | `internal/tun` | TUN device wrapper |
 | `internal/transport` | UDP transport |
 | `Dockerfile` | Multi-stage build of a minimal `govpn` image |
@@ -287,19 +307,19 @@ CI runs each target for 30 seconds. When a target fails, the input is saved in `
 
 Each packet is encrypted and authenticated, so a modified or forged packet is dropped, and a captured packet sent again is dropped too. The handshake gives these properties:
 
-- **New keys on every start.** Each handshake uses fresh ephemeral keys, so a restarted peer never reuses a key and nonce it used before.
+- **New keys on every start and every two minutes.** Each handshake uses fresh ephemeral keys, so a restarted peer never reuses a key and nonce it used before. A session is never used for more than three minutes, so a stolen session key exposes at most three minutes of traffic.
 - **Forward secrecy.** The keys of a session cannot be recomputed from the peers' private keys alone, so stealing a private key later does not decrypt traffic recorded earlier.
 - **Peer authentication.** A peer completes the handshake only with the holder of the private key that matches the public key it was given.
 - **Optional preshared key.** With `-preshared-key-file`, the keys also depend on a secret the peers share. Someone who breaks X25519, for example with a future quantum computer, still cannot compute the keys without it. This holds only while the preshared key stays secret: it does not replace the key pairs, and anyone who has it still needs a private key to complete a handshake.
 
-These gaps remain:
+This gap remains:
 
-- **No rekeying.** A session lasts until a peer restarts. WireGuard starts a new handshake every two minutes, so a stolen session key exposes at most a few minutes of traffic. Here it exposes the whole session.
 - **No denial-of-service protection.** Anyone who knows a peer's public key can make it process handshake initiations, each one costing a Diffie-Hellman computation. WireGuard answers with cookies when it is under load. `govpn` does not.
 
 ## Limitations
 
-- No rekeying or cookies (see [Security](#security))
+- No cookies (see [Security](#security))
+- A peer that does not answer gets a new initiation about every 5 seconds, without end. WireGuard stops after 90 seconds
 - Point-to-point only (one peer)
 - IPv4 only
 - The TUN MTU assumes the underlying link has a 1500-byte MTU

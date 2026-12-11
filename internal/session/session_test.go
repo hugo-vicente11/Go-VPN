@@ -7,6 +7,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"golang.org/x/crypto/chacha20poly1305"
 )
@@ -32,11 +34,18 @@ func newTestSession(t testing.TB, key Key) *Session {
 }
 
 // newSession returns a Session that seals with send and remoteIndex, and
-// opens with recv and localIndex. It fails the test if the Session cannot be
-// created.
+// opens with recv and localIndex, as the responder. It fails the test if the
+// Session cannot be created.
 func newSession(t testing.TB, send, recv Key, remoteIndex, localIndex uint32) *Session {
 	t.Helper()
-	s, err := New(send, recv, remoteIndex, localIndex)
+	return newSessionAs(t, send, recv, remoteIndex, localIndex, false)
+}
+
+// newSessionAs is newSession with the role given: the initiator if
+// isInitiator, the responder otherwise.
+func newSessionAs(t testing.TB, send, recv Key, remoteIndex, localIndex uint32, isInitiator bool) *Session {
+	t.Helper()
+	s, err := New(send, recv, remoteIndex, localIndex, isInitiator)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -183,6 +192,158 @@ func TestSealCounterExhausted(t *testing.T) {
 	if _, err := s.Seal(nil, []byte("hello")); !errors.Is(err, ErrCounterExhausted) {
 		t.Errorf("Seal at counter limit: error = %v, want %v", err, ErrCounterExhausted)
 	}
+}
+
+// The expiry tests run inside synctest.Test, where time is fake: time.Sleep
+// returns at once and moves the clock by exactly the time asked. The Sessions
+// must be created inside the bubble, so New reads the fake clock too.
+
+// TestSealExpires checks that Seal works until the session is
+// RejectAfterTime old, and returns ErrExpired from then on.
+func TestSealExpires(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newTestSession(t, testKey)
+
+		time.Sleep(RejectAfterTime - time.Nanosecond)
+		if _, err := s.Seal(nil, []byte("just in time")); err != nil {
+			t.Fatalf("Seal 1ns before RejectAfterTime: %v", err)
+		}
+
+		time.Sleep(time.Nanosecond)
+		if _, err := s.Seal(nil, []byte("too late")); !errors.Is(err, ErrExpired) {
+			t.Errorf("Seal at RejectAfterTime: error = %v, want %v", err, ErrExpired)
+		}
+	})
+}
+
+// TestOpenExpires checks that Open works until the session is
+// RejectAfterTime old, and returns ErrExpired from then on. Both messages are
+// sealed at the start and neither was opened before, so age is the only
+// reason the second one can fail.
+func TestOpenExpires(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		alice := newSession(t, testKey, otherKey, bobIndex, aliceIndex)
+		bob := newSession(t, otherKey, testKey, aliceIndex, bobIndex)
+		first := seal(t, bob, []byte("first"))
+		second := seal(t, bob, []byte("second"))
+
+		time.Sleep(RejectAfterTime - time.Nanosecond)
+		if _, err := alice.Open(nil, first); err != nil {
+			t.Fatalf("Open 1ns before RejectAfterTime: %v", err)
+		}
+
+		time.Sleep(time.Nanosecond)
+		if _, err := alice.Open(nil, second); !errors.Is(err, ErrExpired) {
+			t.Errorf("Open at RejectAfterTime: error = %v, want %v", err, ErrExpired)
+		}
+	})
+}
+
+// TestOpenChecksExpiryBeforeDecrypting checks that an expired session
+// rejects a message with ErrExpired even when the message would also fail to
+// decrypt. That shows the age is checked first, so an expired session spends
+// no decryption on the message.
+func TestOpenChecksExpiryBeforeDecrypting(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newTestSession(t, testKey)
+		tampered := seal(t, s, []byte("hello"))
+		tampered[len(tampered)-1] ^= 1
+
+		time.Sleep(RejectAfterTime)
+		if _, err := s.Open(nil, tampered); !errors.Is(err, ErrExpired) {
+			t.Errorf("Open(tampered message) on an expired session: error = %v, want %v", err, ErrExpired)
+		}
+	})
+}
+
+// TestNeedsRekeyAfterTime checks that only the initiator asks for a new
+// handshake by time, from the moment the session is RekeyAfterTime old. The
+// responder does not ask even just before RejectAfterTime: it waits for the
+// initiator's handshake.
+func TestNeedsRekeyAfterTime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		initiator := newSessionAs(t, testKey, testKey, testIndex, testIndex, true)
+		responder := newSessionAs(t, testKey, testKey, testIndex, testIndex, false)
+
+		time.Sleep(RekeyAfterTime - time.Nanosecond)
+		if initiator.NeedsRekey() {
+			t.Error("initiator: NeedsRekey 1ns before RekeyAfterTime = true, want false")
+		}
+
+		time.Sleep(time.Nanosecond)
+		if !initiator.NeedsRekey() {
+			t.Error("initiator: NeedsRekey at RekeyAfterTime = false, want true")
+		}
+		if responder.NeedsRekey() {
+			t.Error("responder: NeedsRekey at RekeyAfterTime = true, want false")
+		}
+
+		time.Sleep(RejectAfterTime - RekeyAfterTime - time.Nanosecond)
+		if responder.NeedsRekey() {
+			t.Error("responder: NeedsRekey 1ns before RejectAfterTime = true, want false")
+		}
+	})
+}
+
+// TestNeedsRekeyAfterMessages checks that both roles ask for a new handshake
+// once the session has sealed RekeyAfterMessages messages. Sealing that many
+// would take years, so the test moves the counter to one message before the
+// limit and seals the last one.
+func TestNeedsRekeyAfterMessages(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		isInitiator bool
+	}{
+		{"initiator", true},
+		{"responder", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newSessionAs(t, testKey, testKey, testIndex, testIndex, tc.isInitiator)
+
+			s.sendCounter.Store(RekeyAfterMessages - 1)
+			if s.NeedsRekey() {
+				t.Error("NeedsRekey after RekeyAfterMessages-1 messages = true, want false")
+			}
+
+			seal(t, s, []byte("hello"))
+			if !s.NeedsRekey() {
+				t.Error("NeedsRekey after RekeyAfterMessages messages = false, want true")
+			}
+		})
+	}
+}
+
+// TestRekeyOnReceiveAfter checks the sum behind RekeyOnReceiveAfter: 180s
+// minus 10s minus 5s, as in the whitepaper.
+func TestRekeyOnReceiveAfter(t *testing.T) {
+	if RekeyOnReceiveAfter != 165*time.Second {
+		t.Errorf("RekeyOnReceiveAfter = %v, want 165s", RekeyOnReceiveAfter)
+	}
+}
+
+// TestNeedsRekeyOnReceive checks that only the initiator asks for a new
+// handshake on receive, from the moment the session is RekeyOnReceiveAfter
+// old. The responder does not ask even just before RejectAfterTime.
+func TestNeedsRekeyOnReceive(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		initiator := newSessionAs(t, testKey, testKey, testIndex, testIndex, true)
+		responder := newSessionAs(t, testKey, testKey, testIndex, testIndex, false)
+
+		time.Sleep(RekeyOnReceiveAfter - time.Nanosecond)
+		if initiator.NeedsRekeyOnReceive() {
+			t.Error("initiator: NeedsRekeyOnReceive 1ns before RekeyOnReceiveAfter = true, want false")
+		}
+
+		time.Sleep(time.Nanosecond)
+		if !initiator.NeedsRekeyOnReceive() {
+			t.Error("initiator: NeedsRekeyOnReceive at RekeyOnReceiveAfter = false, want true")
+		}
+
+		time.Sleep(RejectAfterTime - RekeyOnReceiveAfter - time.Nanosecond)
+		if responder.NeedsRekeyOnReceive() {
+			t.Error("responder: NeedsRekeyOnReceive 1ns before RejectAfterTime = true, want false")
+		}
+	})
 }
 
 func TestOpenRejectsShortMessage(t *testing.T) {
