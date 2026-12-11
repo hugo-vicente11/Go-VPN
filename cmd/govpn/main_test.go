@@ -1753,3 +1753,149 @@ func TestForwardTwoPeersRekey(t *testing.T) {
 		}
 	})
 }
+
+// startRespondingForward is startRekeyingForward with forward as the
+// responder of its current session, so the session never asks forward for a
+// rekey by time.
+func startRespondingForward(t *testing.T, h *noise.Handshake) *forwardTest {
+	t.Helper()
+	initiator, responder := newSessionPair(t, 0)
+	state := &peerState{handshake: h, retryInterval: rekeyInterval}
+	state.sessions.Store(&sessionSet{current: responder})
+	return launchForward(t, state, initiator)
+}
+
+// receive puts msg on forward's conn, waits until forward has handled it,
+// and returns everything forward sent and wrote to its device meanwhile.
+func receive(t *testing.T, ft *forwardTest, msg []byte) (sentMsgs, written [][]byte) {
+	t.Helper()
+	ft.conn.put(t, msg)
+	synctest.Wait()
+	for {
+		select {
+		case packet := <-ft.dev.out:
+			written = append(written, packet)
+		default:
+			return sent(ft), written
+		}
+	}
+}
+
+// TestForwardRekeysOnReceive checks that when forward, as the initiator of
+// its current session, only receives, a data message that opens with a
+// session RekeyOnReceiveAfter old makes it send an initiation, and one 1ns
+// earlier does not. The packet still reaches the device. A keepalive counts
+// too, though it writes nothing to the device.
+func TestForwardRekeysOnReceive(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		packet string
+	}{
+		{"packet", "from the peer"},
+		{"keepalive", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				local, _ := newHandshakePair(t)
+				ft := startRekeyingForward(t, local)
+				wantWritten := 1
+				if tc.packet == "" {
+					wantWritten = 0
+				}
+
+				time.Sleep(session.RekeyOnReceiveAfter - time.Nanosecond)
+				msgs, written := receive(t, ft, ft.sealFromPeer(t, []byte(tc.packet)))
+				if len(msgs) != 0 || len(written) != wantWritten {
+					t.Fatalf("1ns before RekeyOnReceiveAfter: forward sent %d messages and wrote %d packets, want 0 and %d", len(msgs), len(written), wantWritten)
+				}
+
+				time.Sleep(time.Nanosecond)
+				msgs, written = receive(t, ft, ft.sealFromPeer(t, []byte(tc.packet)))
+				if len(msgs) != 1 || len(initiations(msgs)) != 1 || len(written) != wantWritten {
+					t.Fatalf("at RekeyOnReceiveAfter: forward sent %d messages, %d of them initiations, and wrote %d packets; want one initiation and %d", len(msgs), len(initiations(msgs)), len(written), wantWritten)
+				}
+			})
+		})
+	}
+}
+
+// TestForwardResponderDoesNotRekeyOnReceive checks that forward, as the
+// responder of its current session, does not start a handshake on receive,
+// even just before the session expires: that is the initiator's job.
+func TestForwardResponderDoesNotRekeyOnReceive(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		local, _ := newHandshakePair(t)
+		ft := startRespondingForward(t, local)
+
+		time.Sleep(session.RejectAfterTime - time.Nanosecond)
+		msgs, written := receive(t, ft, ft.sealFromPeer(t, []byte("from the peer")))
+		if len(msgs) != 0 || len(written) != 1 {
+			t.Fatalf("forward sent %d messages and wrote %d packets, want 0 and 1", len(msgs), len(written))
+		}
+	})
+}
+
+// TestForwardPreviousSessionDoesNotRekeyOnReceive checks that a message that
+// opens with the previous session does not start a handshake, even when that
+// session is RekeyOnReceiveAfter old: it was already replaced, and the
+// current session is young.
+func TestForwardPreviousSessionDoesNotRekeyOnReceive(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		local, peer := newHandshakePair(t)
+		ft := startRekeyingForward(t, local)
+
+		time.Sleep(session.RekeyOnReceiveAfter - session.RekeyAfterTime/2)
+		rekeyAsInitiator(t, ft, peer)
+		time.Sleep(session.RekeyAfterTime / 2)
+
+		msgs, written := receive(t, ft, ft.sealFromPeer(t, []byte("old")))
+		if len(msgs) != 0 || len(written) != 1 {
+			t.Fatalf("forward sent %d messages and wrote %d packets, want 0 and 1", len(msgs), len(written))
+		}
+	})
+}
+
+// TestForwardTwoPeersRekeyOneWay runs two linked forwards for ten minutes of
+// fake time, as in TestForwardTwoPeersRekey, but with packets going one way
+// only, then the other way only. In one of the two, the side that only
+// receives is the initiator, which only a rekey on receive renews in time.
+// Every packet must get through at once.
+func TestForwardTwoPeersRekeyOneWay(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		aSendsToB bool
+	}{
+		{"a to b", true},
+		{"b to a", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ha, hb := newHandshakePair(t)
+				a := launchForward(t, &peerState{handshake: ha, retryInterval: rekeyInterval}, nil)
+				b := launchForward(t, &peerState{handshake: hb, retryInterval: rekeyInterval}, nil)
+				link(t, a, b)
+				link(t, b, a)
+				from, to := a, b
+				if !tc.aSendsToB {
+					from, to = b, a
+				}
+				deliver(t, from, to, "first")
+
+				for i := range 60 {
+					time.Sleep(10 * time.Second)
+					packet := fmt.Sprintf("packet %d", i)
+					from.dev.put(t, []byte(packet))
+					synctest.Wait()
+					select {
+					case got := <-to.dev.out:
+						if string(got) != packet {
+							t.Fatalf("device got %q, want %q", got, packet)
+						}
+					default:
+						t.Fatalf("%q was not delivered at %v", packet, time.Duration(i+1)*10*time.Second)
+					}
+				}
+			})
+		})
+	}
+}

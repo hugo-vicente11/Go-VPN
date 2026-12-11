@@ -313,6 +313,39 @@ func TestNeedsRekeyAfterMessages(t *testing.T) {
 	}
 }
 
+// TestRekeyOnReceiveAfter checks the sum behind RekeyOnReceiveAfter: 180s
+// minus 10s minus 5s, as in the whitepaper.
+func TestRekeyOnReceiveAfter(t *testing.T) {
+	if RekeyOnReceiveAfter != 165*time.Second {
+		t.Errorf("RekeyOnReceiveAfter = %v, want 165s", RekeyOnReceiveAfter)
+	}
+}
+
+// TestNeedsRekeyOnReceive checks that only the initiator asks for a new
+// handshake on receive, from the moment the session is RekeyOnReceiveAfter
+// old. The responder does not ask even just before RejectAfterTime.
+func TestNeedsRekeyOnReceive(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		initiator := newSessionAs(t, testKey, testKey, testIndex, testIndex, true)
+		responder := newSessionAs(t, testKey, testKey, testIndex, testIndex, false)
+
+		time.Sleep(RekeyOnReceiveAfter - time.Nanosecond)
+		if initiator.NeedsRekeyOnReceive() {
+			t.Error("initiator: NeedsRekeyOnReceive 1ns before RekeyOnReceiveAfter = true, want false")
+		}
+
+		time.Sleep(time.Nanosecond)
+		if !initiator.NeedsRekeyOnReceive() {
+			t.Error("initiator: NeedsRekeyOnReceive at RekeyOnReceiveAfter = false, want true")
+		}
+
+		time.Sleep(RejectAfterTime - RekeyOnReceiveAfter - time.Nanosecond)
+		if responder.NeedsRekeyOnReceive() {
+			t.Error("responder: NeedsRekeyOnReceive 1ns before RejectAfterTime = true, want false")
+		}
+	})
+}
+
 func TestOpenRejectsShortMessage(t *testing.T) {
 	s := newTestSession(t, testKey)
 

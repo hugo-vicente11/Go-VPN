@@ -46,6 +46,17 @@ const (
 	// the whitepaper. From then on, Seal and Open return ErrExpired, and a new
 	// handshake must give a new session.
 	RejectAfterTime = 180 * time.Second
+	// KeepaliveTimeout is how long a peer may take to answer with a data
+	// message, Keepalive-Timeout in the whitepaper.
+	KeepaliveTimeout = 10 * time.Second
+	// RekeyTimeout is how long a handshake may take before a new initiation
+	// is sent, Rekey-Timeout in the whitepaper.
+	RekeyTimeout = 5 * time.Second
+	// RekeyOnReceiveAfter is the age at which NeedsRekeyOnReceive asks the
+	// initiator for a new handshake. It leaves KeepaliveTimeout and
+	// RekeyTimeout before RejectAfterTime, so the new session is ready before
+	// this one expires.
+	RekeyOnReceiveAfter = RejectAfterTime - KeepaliveTimeout - RekeyTimeout
 	// RekeyAfterMessages is how many messages a session can seal before
 	// NeedsRekey asks for a new handshake, Rekey-After-Messages in the
 	// whitepaper. It is far below the counter limit, so the new session is
@@ -195,4 +206,13 @@ func (s *Session) NeedsRekey() bool {
 	}
 
 	return s.sendCounter.Load() >= RekeyAfterMessages
+}
+
+// NeedsRekeyOnReceive reports whether a data message received with this
+// session should start a new handshake: this side was the initiator and the
+// session is RekeyOnReceiveAfter old. NeedsRekey only fires when this side
+// sends, so without this rule a session that only receives would never be
+// renewed before it expires. Like NeedsRekey, it is for the initiator only.
+func (s *Session) NeedsRekeyOnReceive() bool {
+	return s.isInitiator && (time.Since(s.createdAt) >= RekeyOnReceiveAfter)
 }

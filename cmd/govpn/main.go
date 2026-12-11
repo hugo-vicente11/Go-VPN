@@ -43,7 +43,7 @@ var errCrossedHandshake = errors.New("both peers started a handshake; ignoring t
 
 // handshakeRetryInterval is how long to wait for a handshake response before
 // sending a new initiation. It is REKEY_TIMEOUT in the whitepaper.
-const handshakeRetryInterval = 5 * time.Second
+const handshakeRetryInterval = session.RekeyTimeout
 
 func main() {
 	if len(os.Args) > 1 {
@@ -633,8 +633,10 @@ func (p *peerState) initiating() bool {
 // current session or while it waits for the response to its initiation. It
 // also sends one after a packet when the current session needs a rekey, and
 // when the current session can no longer seal, because it expired or its
-// counter is exhausted; that packet is dropped. All of these share one
-// limit: at most one initiation per pState.retryInterval.
+// counter is exhausted; that packet is dropped. And it sends one when a data
+// message opens with the current session and that session needs a rekey on
+// receive, so a side that only receives still renews it in time. All of
+// these share one limit: at most one initiation per pState.retryInterval.
 //
 // It returns nil when ctx is cancelled.
 func forward(ctx context.Context, dev device, c conn, pState *peerState) error {
@@ -749,6 +751,8 @@ func forward(ctx context.Context, dev device, c conn, pState *peerState) error {
 					if ok {
 						pState.promoteNext()
 					}
+				} else if s.current.NeedsRekeyOnReceive() {
+					sendInitiationIfDue(pState, c)
 				}
 
 				if !ok {
