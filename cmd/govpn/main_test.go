@@ -502,7 +502,7 @@ func startForward(t *testing.T) *forwardTest {
 func startForwardWith(t *testing.T, h *noise.Handshake) *forwardTest {
 	t.Helper()
 	s, peer := newSessionPair(t, 0)
-	state := &peerState{handshake: h, retryInterval: time.Hour}
+	state := &peerState{handshake: h, retryInterval: time.Hour, attemptTime: time.Hour}
 	state.sessions.Store(&sessionSet{current: s})
 	return launchForward(t, state, peer)
 }
@@ -511,7 +511,7 @@ func startForwardWith(t *testing.T, h *noise.Handshake) *forwardTest {
 // starts, so forward sends an initiation at once and again every interval.
 func startHandshakingForward(t *testing.T, h *noise.Handshake, interval time.Duration) *forwardTest {
 	t.Helper()
-	return launchForward(t, &peerState{handshake: h, retryInterval: interval}, nil)
+	return launchForward(t, &peerState{handshake: h, retryInterval: interval, attemptTime: time.Hour}, nil)
 }
 
 // launchForward runs forward with state in the background. When the test
@@ -1183,8 +1183,8 @@ func TestForwardTwoPeers(t *testing.T) {
 	ha, hb := newHandshakePair(t)
 	// A long interval, so the first initiations are the only ones: a retry
 	// cannot hide a crossed handshake that went wrong.
-	a := launchForward(t, &peerState{handshake: ha, retryInterval: time.Hour}, nil)
-	b := launchForward(t, &peerState{handshake: hb, retryInterval: time.Hour}, nil)
+	a := launchForward(t, &peerState{handshake: ha, retryInterval: time.Hour, attemptTime: time.Hour}, nil)
+	b := launchForward(t, &peerState{handshake: hb, retryInterval: time.Hour, attemptTime: time.Hour}, nil)
 	link(t, a, b)
 	link(t, b, a)
 
@@ -1236,8 +1236,8 @@ func TestForwardTwoPeersPresharedKey(t *testing.T) {
 			keyA, keyB := newKey(t), newKey(t)
 			ha := noise.NewHandshake(keyA, keyB.PublicKey(), tc.pskA)
 			hb := noise.NewHandshake(keyB, keyA.PublicKey(), tc.pskB)
-			a := launchForward(t, &peerState{handshake: ha, retryInterval: time.Hour}, nil)
-			b := launchForward(t, &peerState{handshake: hb, retryInterval: time.Hour}, nil)
+			a := launchForward(t, &peerState{handshake: ha, retryInterval: time.Hour, attemptTime: time.Hour}, nil)
+			b := launchForward(t, &peerState{handshake: hb, retryInterval: time.Hour, attemptTime: time.Hour}, nil)
 			link(t, a, b)
 			link(t, b, a)
 
@@ -1482,7 +1482,7 @@ func TestForwardResponderFirstHandshake(t *testing.T) {
 	// local loses crossed handshakes, so it answers the peer's initiation
 	// even though it sent its own when it started.
 	local, peer := newOrderedHandshakePair(t, false)
-	ft := launchForward(t, &peerState{handshake: local, retryInterval: time.Hour}, nil)
+	ft := launchForward(t, &peerState{handshake: local, retryInterval: time.Hour, attemptTime: time.Hour}, nil)
 	checkInitiation(t, ft.conn.take(t))
 
 	s := answerAsPeer(t, ft, peer)
@@ -1555,7 +1555,7 @@ const rekeyInterval = handshakeRetryInterval
 func startRekeyingForward(t *testing.T, h *noise.Handshake) *forwardTest {
 	t.Helper()
 	s, peer := newSessionPair(t, 0)
-	state := &peerState{handshake: h, retryInterval: rekeyInterval}
+	state := &peerState{handshake: h, retryInterval: rekeyInterval, attemptTime: time.Hour}
 	state.sessions.Store(&sessionSet{current: s})
 	return launchForward(t, state, peer)
 }
@@ -1718,8 +1718,8 @@ func TestForwardRetriesRekeyInitiation(t *testing.T) {
 func TestForwardTwoPeersRekey(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ha, hb := newHandshakePair(t)
-		a := launchForward(t, &peerState{handshake: ha, retryInterval: rekeyInterval}, nil)
-		b := launchForward(t, &peerState{handshake: hb, retryInterval: rekeyInterval}, nil)
+		a := launchForward(t, &peerState{handshake: ha, retryInterval: rekeyInterval, attemptTime: time.Hour}, nil)
+		b := launchForward(t, &peerState{handshake: hb, retryInterval: rekeyInterval, attemptTime: time.Hour}, nil)
 		link(t, a, b)
 		link(t, b, a)
 		deliver(t, a, b, "first")
@@ -1760,7 +1760,7 @@ func TestForwardTwoPeersRekey(t *testing.T) {
 func startRespondingForward(t *testing.T, h *noise.Handshake) *forwardTest {
 	t.Helper()
 	initiator, responder := newSessionPair(t, 0)
-	state := &peerState{handshake: h, retryInterval: rekeyInterval}
+	state := &peerState{handshake: h, retryInterval: rekeyInterval, attemptTime: time.Hour}
 	state.sessions.Store(&sessionSet{current: responder})
 	return launchForward(t, state, initiator)
 }
@@ -1871,8 +1871,8 @@ func TestForwardTwoPeersRekeyOneWay(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				ha, hb := newHandshakePair(t)
-				a := launchForward(t, &peerState{handshake: ha, retryInterval: rekeyInterval}, nil)
-				b := launchForward(t, &peerState{handshake: hb, retryInterval: rekeyInterval}, nil)
+				a := launchForward(t, &peerState{handshake: ha, retryInterval: rekeyInterval, attemptTime: time.Hour}, nil)
+				b := launchForward(t, &peerState{handshake: hb, retryInterval: rekeyInterval, attemptTime: time.Hour}, nil)
 				link(t, a, b)
 				link(t, b, a)
 				from, to := a, b
