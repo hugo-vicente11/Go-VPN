@@ -12,10 +12,10 @@ Built as a learning project. Each peer has its own key pair, and the peers run t
 app -> tun0 -> govpn -> UDP -> govpn -> tun0 -> app
 ```
 
-- On startup, each peer sends a handshake initiation to the other, and sends a new one every 5 seconds, plus a small random delay, until a handshake finishes. The other peer answers with a handshake response. Both sides then hold the same two new keys, one for each direction.
+- On startup, each peer sends a handshake initiation to the other, and sends a new one every 5 seconds, plus a small random delay, until a handshake finishes. If no answer comes for 90 seconds, it gives up until there is traffic to send (see [Giving up](#giving-up)). The other peer answers with a handshake response. Both sides then hold the same two new keys, one for each direction.
 - If both peers start a handshake at the same moment, the one with the greater public key keeps its own and the other answers it, so both end with the same keys.
 - While packets flow, the peers replace the keys every two minutes with a new handshake, without stopping the tunnel (see [Rekeying](#rekeying)).
-- Reads IP packets from a TUN device, encrypts each one, and sends it as a UDP datagram to the peer. Until a handshake has finished, packets are dropped.
+- Reads IP packets from a TUN device, encrypts each one, and sends it as a UDP datagram to the peer. Until a handshake has finished, packets are dropped, and a dropped packet starts a handshake if none is in progress.
 - Receives datagrams from the peer, decrypts them, and writes the packets back to the TUN device.
 - Datagrams from any address other than the configured peer are dropped. So are datagrams that fail to decrypt and invalid handshake messages, without a reply or a log line.
 - Each message is accepted at most once. Messages may arrive out of order, but one that was already received, or is more than 63 counters older than the newest one, is dropped the same way. A handshake initiation is accepted only if its timestamp is newer than the last one accepted from the peer.
@@ -49,7 +49,7 @@ A session, the two keys one handshake gives, is used for at most three minutes. 
 | 165 seconds | If the initiator has only been receiving, it starts a new handshake the next time it receives a packet. |
 | 180 seconds | The session expires: it no longer encrypts or decrypts anything. A packet sent with it is dropped and starts a new handshake. |
 
-Either peer also starts a new handshake after sending 2^60 packets with one session. Only the initiator rekeys by time, so the two peers do not start a handshake at the same moment. A peer sends at most one initiation every 5 seconds, and sends a new one about every 5 seconds until the response arrives.
+Either peer also starts a new handshake after sending 2^60 packets with one session. Only the initiator rekeys by time, so the two peers do not start a handshake at the same moment. A peer sends at most one initiation every 5 seconds, and sends a new one about every 5 seconds until the response arrives, for up to 90 seconds.
 
 No packet is lost while the keys change:
 
@@ -57,6 +57,18 @@ No packet is lost while the keys change:
 - Each peer keeps the previous session to receive with, so packets sent with the old keys just before the switch are still accepted, until that session expires.
 
 An idle tunnel sends nothing, so it is not rekeyed. The first packet after three idle minutes is dropped and starts a new handshake, and the tunnel works again one round trip later.
+
+### Giving up
+
+A peer does not send initiations forever. If no handshake finishes within 90 seconds of the first initiation, it stops sending them, as WireGuard does, and logs one line:
+
+```
+peer did not answer handshake for 1m30s, giving up
+```
+
+The next packet to send starts a new attempt: it is dropped, an initiation goes out at once, and the retries start again, for another 90 seconds. So the tunnel comes back on its own when the other peer does, as soon as either side has something to send. A finished handshake ends the attempt, so the next rekey gets the full 90 seconds again.
+
+To see it with Docker, start only `govpn-a` and watch it with `tcpdump`: the initiations stop after about 90 seconds, and the log line appears. A `ping 10.0.1.1` inside `govpn-a` then sends a new initiation at once, and the retries start again. Start `govpn-b` while they last, or after it gives up again: `govpn-b` sends its own initiation when it starts, so the tunnel comes up either way, and the pings get replies.
 
 ## Requirements
 
@@ -319,7 +331,6 @@ This gap remains:
 ## Limitations
 
 - No cookies (see [Security](#security))
-- A peer that does not answer gets a new initiation about every 5 seconds, without end. WireGuard stops after 90 seconds
 - Point-to-point only (one peer)
 - IPv4 only
 - The TUN MTU assumes the underlying link has a 1500-byte MTU
