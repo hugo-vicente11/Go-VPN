@@ -66,6 +66,10 @@ const (
 	// new handshake, Rekey-After-Time in the whitepaper. It leaves time for
 	// the handshake to finish before RejectAfterTime.
 	RekeyAfterTime = 120 * time.Second
+	// RekeyAttemptTime is how long a peer keeps sending initiations without
+	// an answer before it gives up, Rekey-Attempt-Time in the whitepaper.
+	// New traffic starts a new attempt.
+	RekeyAttemptTime = 90 * time.Second
 )
 
 // Errors returned by Open and Seal.

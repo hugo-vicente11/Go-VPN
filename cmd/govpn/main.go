@@ -210,6 +210,7 @@ func run(port int, peer netip.AddrPort, addr netip.Prefix, privateKeyFile, presh
 	var pState peerState
 	pState.handshake = handshake
 	pState.retryInterval = handshakeRetryInterval
+	pState.attemptTime = session.RekeyAttemptTime
 	return forward(ctx, dev, t, &pState)
 }
 
@@ -415,7 +416,9 @@ type peerState struct {
 	handshake      *noise.Handshake // nil means this peer does not handshake
 	sessions       atomic.Pointer[sessionSet]
 	retryInterval  time.Duration // the shortest time between two initiations
+	attemptTime    time.Duration // how long an attempt may go unanswered before the retry loop gives up
 	lastInitiation time.Time     // when the last initiation was created; guarded by mu
+	attemptStart   time.Time     // when the current attempt sent its first initiation, zero if none; guarded by mu
 }
 
 // initiateIfDue creates a new initiation message, as the initiator, unless
@@ -424,6 +427,10 @@ type peerState struct {
 // The retry loop and every packet sent after a rekey is due call it, so the
 // limit keeps them to one initiation per retryInterval between them. It
 // holds mu because the receive loop uses the same handshake.
+//
+// An initiation starts a new attempt when there is none, or when the current
+// one is attemptTime old, because the retry loop has then given up and only
+// new traffic calls it. A finished handshake ends the attempt.
 func (p *peerState) initiateIfDue() ([]byte, error) {
 	if p.handshake == nil {
 		return nil, nil
@@ -438,7 +445,11 @@ func (p *peerState) initiateIfDue() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+
 	p.lastInitiation = time.Now()
+	if p.attemptStart.IsZero() || time.Since(p.attemptStart) >= p.attemptTime {
+		p.attemptStart = time.Now()
+	}
 
 	return msg, nil
 }
@@ -549,6 +560,8 @@ func (p *peerState) answerInitiation(msg []byte) ([]byte, *session.Session, erro
 		return nil, nil, err
 	}
 
+	p.attemptStart = time.Time{}
+
 	return resp, s, nil
 }
 
@@ -568,6 +581,8 @@ func (p *peerState) finishHandshake(msg []byte) (*session.Session, error) {
 	if err != nil {
 		return nil, err
 	}
+
+	p.attemptStart = time.Time{}
 
 	return s, nil
 }
@@ -608,6 +623,20 @@ func (p *peerState) initiating() bool {
 	return true
 }
 
+// isAttemptOld reports whether the current attempt started attemptTime ago
+// or more without a finished handshake, so the retry loop should give up. It
+// reports false when there is no attempt. It holds mu because the receive
+// loop ends attempts.
+func (p *peerState) isAttemptOld() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.attemptStart.IsZero() && time.Since(p.attemptStart) >= p.attemptTime {
+		return true
+	}
+
+	return false
+}
+
 // forward moves packets in both directions until ctx is cancelled: it reads
 // packets from dev, seals them with the current session and sends them on c,
 // and it receives messages from c, opens them with one of the sessions and
@@ -631,7 +660,10 @@ func (p *peerState) initiating() bool {
 // If pState has a handshake, forward sends an initiation when it starts, and
 // again every pState.retryInterval, plus some jitter, while there is no
 // current session or while it waits for the response to its initiation. It
-// also sends one after a packet when the current session needs a rekey, and
+// gives up, and logs it once, when an attempt goes pState.attemptTime without
+// a finished handshake. It also sends one after a packet when there is no
+// session, which starts a new attempt after giving up, after a packet when
+// the current session needs a rekey, and
 // when the current session can no longer seal, because it expired or its
 // counter is exhausted; that packet is dropped. And it sends one when a data
 // message opens with the current session and that session needs a rekey on
@@ -653,9 +685,17 @@ func forward(ctx context.Context, dev device, c conn, pState *peerState) error {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			loggedGiveUp := false
 			for {
-				if pState.currentSession() == nil || pState.initiating() {
+				old := pState.isAttemptOld()
+				if (pState.currentSession() == nil || pState.initiating()) && !old {
 					sendInitiationIfDue(pState, c)
+					loggedGiveUp = false
+				}
+
+				if !loggedGiveUp && old {
+					fmt.Fprintf(os.Stderr, "peer did not answer handshake for %s, giving up\n", pState.attemptTime)
+					loggedGiveUp = true
 				}
 
 				select {
@@ -796,7 +836,10 @@ func forward(ctx context.Context, dev device, c conn, pState *peerState) error {
 		s := pState.currentSession()
 		if s == nil {
 			// No handshake has finished, so there is no key to seal the
-			// packet with. Drop it, as a network with no route would.
+			// packet with. Drop the packet, as a network with no route
+			// would, but ask for a handshake, so that traffic starts a
+			// new one even after the retry loop has given up.
+			sendInitiationIfDue(pState, c)
 			continue
 		}
 		msg, err := s.Seal(readBuf[:0], readBuf[session.HeaderSize:session.HeaderSize+nRead])
