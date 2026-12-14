@@ -1899,3 +1899,253 @@ func TestForwardTwoPeersRekeyOneWay(t *testing.T) {
 		})
 	}
 }
+
+// startGivingUpForward starts forward as govpn starts it, with h, no session,
+// and govpn's retryInterval and attemptTime, so the retry loop gives up once
+// the first attempt is session.RekeyAttemptTime old. Run it in a synctest
+// bubble.
+func startGivingUpForward(t *testing.T, h *noise.Handshake) *forwardTest {
+	t.Helper()
+	return launchForward(t, &peerState{handshake: h, retryInterval: rekeyInterval, attemptTime: session.RekeyAttemptTime}, nil)
+}
+
+// sleepAndCollect sleeps for d in steps of 30s, and returns everything
+// forward sent meanwhile. Taking the messages at each step keeps ft.conn.out
+// from filling up, which would block the retry loop.
+func sleepAndCollect(ft *forwardTest, d time.Duration) [][]byte {
+	const step = 30 * time.Second
+	var msgs [][]byte
+	for d > 0 {
+		s := min(d, step)
+		time.Sleep(s)
+		synctest.Wait()
+		msgs = append(msgs, sent(ft)...)
+		d -= s
+	}
+	return msgs
+}
+
+// captureStderr sends os.Stderr to a temporary file until the test ends, and
+// returns a function that reads what was written so far.
+func captureStderr(t *testing.T) func() string {
+	t.Helper()
+	f, err := os.CreateTemp(t.TempDir(), "stderr")
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved := os.Stderr
+	os.Stderr = f
+	t.Cleanup(func() {
+		os.Stderr = saved
+		f.Close()
+	})
+	return func() string {
+		b, err := os.ReadFile(f.Name())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+}
+
+// giveUpLine is the start of the line forward logs when it gives up.
+const giveUpLine = "peer did not answer handshake for"
+
+// TestForwardGivesUpHandshake checks that forward retries an unanswered
+// handshake until it is RekeyAttemptTime old, then stops sending initiations
+// and logs it once, however long it then waits.
+func TestForwardGivesUpHandshake(t *testing.T) {
+	stderr := captureStderr(t)
+	synctest.Test(t, func(t *testing.T) {
+		local, _ := newHandshakePair(t)
+		ft := startGivingUpForward(t, local)
+
+		// The retry loop wakes every retryInterval plus up to a third of it,
+		// so it sees the attempt is old within two intervals of
+		// RekeyAttemptTime.
+		msgs := sleepAndCollect(ft, session.RekeyAttemptTime+2*rekeyInterval)
+		// One at the start, then one about every 5 to 6.7 seconds.
+		if n := len(initiations(msgs)); n < 10 {
+			t.Errorf("%d initiations before giving up, want at least 10", n)
+		}
+		if n := strings.Count(stderr(), giveUpLine); n != 1 {
+			t.Fatalf("logged giving up %d times, want 1", n)
+		}
+
+		if n := len(sleepAndCollect(ft, 10*time.Minute)); n != 0 {
+			t.Errorf("forward sent %d messages in the 10 minutes after giving up, want none", n)
+		}
+		if n := strings.Count(stderr(), giveUpLine); n != 1 {
+			t.Errorf("logged giving up %d times after 10 more minutes, want 1", n)
+		}
+		if got := stderr(); !strings.Contains(got, giveUpLine+" 1m30s, giving up\n") {
+			t.Errorf("stderr = %q, want the give-up line with 1m30s", got)
+		}
+	})
+}
+
+// TestForwardRestartsHandshakeAfterGivingUp checks that after forward gives
+// up, packets start a new attempt with one initiation, however many there
+// are, that the retry loop then retries it, and that the new attempt gives up
+// and logs it again on its own schedule.
+func TestForwardRestartsHandshakeAfterGivingUp(t *testing.T) {
+	stderr := captureStderr(t)
+	synctest.Test(t, func(t *testing.T) {
+		local, _ := newHandshakePair(t)
+		ft := startGivingUpForward(t, local)
+		sleepAndCollect(ft, session.RekeyAttemptTime+2*rekeyInterval)
+
+		if n := len(initiations(sendPackets(t, ft, 10))); n != 1 {
+			t.Fatalf("10 packets after giving up: %d initiations, want 1", n)
+		}
+		if n := len(initiations(sleepAndCollect(ft, 3*rekeyInterval))); n == 0 {
+			t.Fatal("no retry after a packet started a new attempt")
+		}
+		if n := strings.Count(stderr(), giveUpLine); n != 1 {
+			t.Errorf("logged giving up %d times during the new attempt, want 1", n)
+		}
+
+		// The new attempt started when the packets were sent, three
+		// intervals ago, so it gives up RekeyAttemptTime after that.
+		sleepAndCollect(ft, session.RekeyAttemptTime)
+		if n := strings.Count(stderr(), giveUpLine); n != 2 {
+			t.Errorf("logged giving up %d times after the new attempt, want 2", n)
+		}
+		if n := len(sleepAndCollect(ft, 10*time.Minute)); n != 0 {
+			t.Errorf("forward sent %d messages after giving up again, want none", n)
+		}
+	})
+}
+
+// TestForwardHandshakeAfterGivingUp checks that the tunnel comes back when
+// the peer does: after forward gives up, a packet starts a new attempt, the
+// peer answers it, and the retries stop.
+func TestForwardHandshakeAfterGivingUp(t *testing.T) {
+	stderr := captureStderr(t)
+	synctest.Test(t, func(t *testing.T) {
+		local, peer := newHandshakePair(t)
+		ft := startGivingUpForward(t, local)
+		sleepAndCollect(ft, session.RekeyAttemptTime+2*rekeyInterval)
+
+		ft.dev.put(t, []byte("packet"))
+		s := completeHandshake(t, ft, peer)
+		checkTunnel(t, ft, s)
+
+		if n := len(sleepAndCollect(ft, 10*time.Minute)); n != 0 {
+			t.Errorf("forward sent %d messages after the handshake finished, want none", n)
+		}
+		if n := strings.Count(stderr(), giveUpLine); n != 1 {
+			t.Errorf("logged giving up %d times, want 1: the second attempt finished", n)
+		}
+	})
+}
+
+// TestPeerStateAttempt checks when initiateIfDue starts an attempt: at the
+// first initiation, not at a retry within attemptTime, and again at the
+// first initiation once the attempt is attemptTime old.
+func TestPeerStateAttempt(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const attemptTime = time.Minute
+		local, _ := newHandshakePair(t)
+		p := &peerState{handshake: local, retryInterval: time.Second, attemptTime: attemptTime}
+
+		if p.isAttemptOld() {
+			t.Error("isAttemptOld = true with no attempt, want false")
+		}
+
+		initiate := func() {
+			t.Helper()
+			if msg, err := p.initiateIfDue(); err != nil || msg == nil {
+				t.Fatalf("initiateIfDue = %x, %v; want an initiation", msg, err)
+			}
+		}
+
+		initiate()
+		start := p.attemptStart
+		if !start.Equal(time.Now()) {
+			t.Fatalf("attemptStart = %v, want now, %v", start, time.Now())
+		}
+
+		time.Sleep(attemptTime - time.Nanosecond)
+		initiate()
+		if !p.attemptStart.Equal(start) {
+			t.Error("a retry within attemptTime moved attemptStart, want it kept")
+		}
+		if p.isAttemptOld() {
+			t.Error("isAttemptOld = true 1ns before attemptTime, want false")
+		}
+
+		time.Sleep(time.Nanosecond)
+		if !p.isAttemptOld() {
+			t.Error("isAttemptOld = false at attemptTime, want true")
+		}
+		time.Sleep(time.Second)
+		initiate()
+		if !p.attemptStart.Equal(time.Now()) {
+			t.Error("an initiation after attemptTime kept the old attemptStart, want a new attempt")
+		}
+		if p.isAttemptOld() {
+			t.Error("isAttemptOld = true right after a new attempt started, want false")
+		}
+	})
+}
+
+// TestPeerStateFinishedHandshakeEndsAttempt checks that a finished handshake
+// ends the attempt, whichever side this peer was.
+func TestPeerStateFinishedHandshakeEndsAttempt(t *testing.T) {
+	t.Run("initiator", func(t *testing.T) {
+		local, peer := newHandshakePair(t)
+		p := &peerState{handshake: local, attemptTime: time.Hour}
+
+		initiation, err := p.initiateIfDue()
+		if err != nil {
+			t.Fatalf("initiateIfDue: %v", err)
+		}
+		if err := peer.ConsumeInitiation(initiation); err != nil {
+			t.Fatalf("ConsumeInitiation: %v", err)
+		}
+		response, err := peer.CreateResponse()
+		if err != nil {
+			t.Fatalf("CreateResponse: %v", err)
+		}
+		if _, err := p.finishHandshake(response); err != nil {
+			t.Fatalf("finishHandshake: %v", err)
+		}
+		if !p.attemptStart.IsZero() {
+			t.Errorf("attemptStart = %v after finishHandshake, want zero", p.attemptStart)
+		}
+	})
+
+	t.Run("responder", func(t *testing.T) {
+		local, peer := newHandshakePair(t)
+		// An attempt this side started earlier, whose initiation was lost.
+		p := &peerState{handshake: local, attemptTime: time.Hour, attemptStart: time.Now()}
+
+		initiation, err := peer.CreateInitiation()
+		if err != nil {
+			t.Fatalf("CreateInitiation: %v", err)
+		}
+		if _, _, err := p.answerInitiation(initiation); err != nil {
+			t.Fatalf("answerInitiation: %v", err)
+		}
+		if !p.attemptStart.IsZero() {
+			t.Errorf("attemptStart = %v after answerInitiation, want zero", p.attemptStart)
+		}
+	})
+
+	t.Run("invalid response", func(t *testing.T) {
+		local, _ := newHandshakePair(t)
+		p := &peerState{handshake: local, attemptTime: time.Hour}
+
+		if _, err := p.initiateIfDue(); err != nil {
+			t.Fatalf("initiateIfDue: %v", err)
+		}
+		start := p.attemptStart
+		if _, err := p.finishHandshake(make([]byte, 92)); err == nil {
+			t.Fatal("finishHandshake accepted a zero response")
+		}
+		if !p.attemptStart.Equal(start) {
+			t.Error("a rejected response changed attemptStart, want the attempt kept")
+		}
+	})
+}
