@@ -796,7 +796,10 @@ func forward(ctx context.Context, dev device, c conn, pState *peerState) error {
 		s := pState.currentSession()
 		if s == nil {
 			// No handshake has finished, so there is no key to seal the
-			// packet with. Drop it, as a network with no route would.
+			// packet with. Drop the packet, as a network with no route
+			// would, but ask for a handshake, so that traffic starts a
+			// new one even after the retry loop has given up.
+			sendInitiationIfDue(pState, c)
 			continue
 		}
 		msg, err := s.Seal(readBuf[:0], readBuf[session.HeaderSize:session.HeaderSize+nRead])
